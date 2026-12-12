@@ -26,7 +26,7 @@ func TestValidationErrors(t *testing.T) {
 		`quota: {error_patterns: ["("]}`: "error_patterns",
 	}
 	for extra, want := range cases {
-		_, err := Parse([]byte("chains: [{name: c, kind: evm, upstreams: [{name: u, url: 'http://x', " + strings.Trim(strings.Replace(extra, ": ", ": ", 1), " ") + "}]}]"))
+		_, err := Parse([]byte("chains: [{name: c, kind: evm, upstreams: [{name: u, url: 'http://x', " + extra + "}]}]"))
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: got %v, want error mentioning %q", extra, err, want)
 		}

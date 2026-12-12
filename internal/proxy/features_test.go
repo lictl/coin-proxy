@@ -57,14 +57,14 @@ type esplora struct {
 	route func(w http.ResponseWriter, r *http.Request) bool
 }
 
-func newEsplora(t *testing.T, tip int, route func(w http.ResponseWriter, r *http.Request) bool) *esplora {
+func newEsplora(t *testing.T, route func(w http.ResponseWriter, r *http.Request) bool) *esplora {
 	e := &esplora{hits: map[string]int{}, route: route}
 	e.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		e.mu.Lock()
 		e.hits[r.URL.Path]++
 		e.mu.Unlock()
 		if r.URL.Path == "/blocks/tip/height" {
-			fmt.Fprint(w, tip)
+			_, _ = fmt.Fprint(w, esploraTip)
 			return
 		}
 		if e.route != nil && e.route(w, r) {
@@ -83,6 +83,7 @@ func (e *esplora) count(p string) int {
 }
 
 const (
+	esploraTip    = 870000
 	txConfirmed   = "aa00000000000000000000000000000000000000000000000000000000000001"
 	txUnconfirmed = "aa00000000000000000000000000000000000000000000000000000000000002"
 	txShallow     = "aa00000000000000000000000000000000000000000000000000000000000003"
@@ -93,15 +94,15 @@ func esploraRoutes(w http.ResponseWriter, r *http.Request) bool {
 	w.Header().Set("Content-Type", "application/json")
 	switch r.URL.Path {
 	case "/tx/" + txConfirmed:
-		fmt.Fprint(w, `{"txid":"`+txConfirmed+`","status":{"confirmed":true,"block_height":800000}}`)
+		_, _ = fmt.Fprint(w, `{"txid":"`+txConfirmed+`","status":{"confirmed":true,"block_height":800000}}`)
 	case "/tx/" + txUnconfirmed:
-		fmt.Fprint(w, `{"txid":"`+txUnconfirmed+`","status":{"confirmed":false}}`)
+		_, _ = fmt.Fprint(w, `{"txid":"`+txUnconfirmed+`","status":{"confirmed":false}}`)
 	case "/tx/" + txShallow:
-		fmt.Fprint(w, `{"txid":"`+txShallow+`","status":{"confirmed":true,"block_height":869999}}`)
+		_, _ = fmt.Fprint(w, `{"txid":"`+txShallow+`","status":{"confirmed":true,"block_height":869999}}`)
 	case "/block/" + blockHash, "/block/" + blockHash + "/status":
-		fmt.Fprint(w, `{"id":"`+blockHash+`"}`)
+		_, _ = fmt.Fprint(w, `{"id":"`+blockHash+`"}`)
 	case "/address/bc1qxyz/txs":
-		fmt.Fprint(w, `[]`)
+		_, _ = fmt.Fprint(w, `[]`)
 	default:
 		return false
 	}
@@ -109,7 +110,7 @@ func esploraRoutes(w http.ResponseWriter, r *http.Request) bool {
 }
 
 func TestRESTCacheRules(t *testing.T) {
-	e := newEsplora(t, 870000, esploraRoutes)
+	e := newEsplora(t, esploraRoutes)
 	m := managerFromYAML(t, fmt.Sprintf(`
 defaults: {health_interval: 1h}
 chains:
@@ -285,16 +286,16 @@ chains:
 }
 
 func TestRetryOnStatusREST(t *testing.T) {
-	picky := newEsplora(t, 870000, func(w http.ResponseWriter, r *http.Request) bool {
+	picky := newEsplora(t, func(w http.ResponseWriter, r *http.Request) bool {
 		if strings.HasPrefix(r.URL.Path, "/address/") {
 			http.Error(w, "Invalid Bitcoin address", http.StatusBadRequest)
 			return true
 		}
 		return false
 	})
-	good := newEsplora(t, 870000, func(w http.ResponseWriter, r *http.Request) bool {
+	good := newEsplora(t, func(w http.ResponseWriter, r *http.Request) bool {
 		if strings.HasPrefix(r.URL.Path, "/address/") {
-			fmt.Fprint(w, `{"address":"ok"}`)
+			_, _ = fmt.Fprint(w, `{"address":"ok"}`)
 			return true
 		}
 		return false
@@ -420,7 +421,7 @@ chains:
 
 func TestBroadcastEsploraREST(t *testing.T) {
 	var posted atomic.Int32
-	e := newEsplora(t, 870000, func(w http.ResponseWriter, r *http.Request) bool {
+	e := newEsplora(t, func(w http.ResponseWriter, r *http.Request) bool {
 		if r.Method == "POST" && r.URL.Path == "/tx" {
 			posted.Add(1)
 			b, _ := io.ReadAll(r.Body)
@@ -428,7 +429,7 @@ func TestBroadcastEsploraREST(t *testing.T) {
 				http.Error(w, "bad body "+string(b), 400)
 				return true
 			}
-			fmt.Fprint(w, "txid-from-esplora")
+			_, _ = fmt.Fprint(w, "txid-from-esplora")
 			return true
 		}
 		return false

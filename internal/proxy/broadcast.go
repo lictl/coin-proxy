@@ -267,7 +267,7 @@ func (r *Router) broadcastREST(ctx context.Context, tx string) (int, http.Header
 }
 
 func summarize(res BroadcastResult) string {
-	var parts []string
+	parts := make([]string, 0, len(res.Rejected)+len(res.Errors))
 	for n, m := range res.Rejected {
 		parts = append(parts, n+": "+m)
 	}
