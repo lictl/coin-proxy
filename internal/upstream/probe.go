@@ -19,7 +19,8 @@ const identityRecheck = 10 * time.Minute
 func (u *Upstream) Probe(ctx context.Context, c config.Chain) {
 	now := time.Now()
 	u.mu.Lock()
-	skip := u.adminDisabled || now.Before(u.cooldownUntil)
+	// Probes cost quota too: don't spend it on an exhausted upstream.
+	skip := u.adminDisabled || now.Before(u.cooldownUntil) || u.quotaExhaustedLocked(now)
 	proto := u.protocol
 	u.mu.Unlock()
 	if skip {
@@ -68,6 +69,7 @@ func (u *Upstream) call(ctx context.Context, method, params string, record bool)
 	start := time.Now()
 	status, body, hdr, err := u.PostJSON(ctx, jsonrpc.NewRequest(method, json.RawMessage(params)))
 	o, resp := ClassifyJSONRPC(u.spec, status, body, hdr, err, ctx.Err() != nil)
+	o = u.Adjust(o, body)
 	if record {
 		u.inflight.Add(1)
 		u.Report("", o, time.Since(start))
@@ -102,7 +104,10 @@ func (u *Upstream) probeJSONRPC(ctx context.Context, c config.Chain) {
 	now := time.Now()
 	u.mu.Lock()
 	needIdentity := u.identityAt.IsZero() || now.Sub(u.identityAt) > identityRecheck
-	needBatch := u.batch == unknown
+	// "No batch support" is re-checked like unsupported methods: it may
+	// have been learned from a transient error.
+	needBatch := u.batch == unknown ||
+		(u.batch == no && u.Cfg.Batch == "auto" && now.Sub(u.batchAt) > u.opts.UnsupportedTTL)
 	needMethods := u.Cfg.ProbeMethods == nil || *u.Cfg.ProbeMethods
 	needMethods = needMethods && len(u.spec.ProbeMethods) > 0 &&
 		(u.methodsProbeAt.IsZero() || now.Sub(u.methodsProbeAt) > u.opts.UnsupportedTTL)
@@ -162,6 +167,13 @@ func (u *Upstream) detectBatch(ctx context.Context) {
 	if err != nil || status == http.StatusTooManyRequests || status >= 500 {
 		return // inconclusive
 	}
+	if single, ok := jsonrpc.ParseResponse(resp); ok && single.Error != nil {
+		switch ClassifyRPCError(u.spec, single.Error) {
+		case RateLimited, QuotaExceeded:
+			return // says nothing about batch support
+		case OK, Unsupported, CannotServe, Failure, Aborted:
+		}
+	}
 	items, ok := jsonrpc.ParseBatchResponse(resp)
 	supported := ok && len(items) == 2
 	if supported {
@@ -192,7 +204,7 @@ func (u *Upstream) probeMethods(ctx context.Context) {
 			u.mu.Lock()
 			delete(u.unsupported, pm.Method)
 			u.mu.Unlock()
-		case RateLimited, Failure, Aborted:
+		case RateLimited, QuotaExceeded, Failure, Aborted:
 			return // inconclusive; retry next cycle
 		}
 	}
@@ -217,7 +229,7 @@ func (u *Upstream) probeREST(ctx context.Context, detectOnly bool) bool {
 	}
 	start := time.Now()
 	status, body, hdr, err := u.DoREST(ctx, http.MethodGet, p, "", nil, "")
-	o := ClassifyREST(status, body, hdr, err, ctx.Err() != nil)
+	o := u.Adjust(ClassifyREST(status, body, hdr, err, ctx.Err() != nil), body)
 	if o.Kind == OK && status != http.StatusOK {
 		o = Outcome{Kind: Failure, Status: status, Msg: httpMsg(status, body)}
 	}

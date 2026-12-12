@@ -12,8 +12,9 @@ chains:
   - name: eth
     kind: evm
     chain_id: 31337
+    cache: {enabled: true, safe_depth: 2}
     upstreams:
-      - {name: chaos-a, url: "http://chaos-a:8545"}
+      - {name: chaos-a, url: "http://chaos-a:8545", retry_on_status: [400]}
       - {name: anvil-b, url: "http://anvil-b:8545"}
       - {name: wrong-chain, url: "http://anvil-other:8545"}
 
@@ -36,5 +37,7 @@ chains:
   - name: btc
     kind: bitcoin
     network: regtest
+    cache: {enabled: true}
+    broadcast: {intercept_rpc: true}
     upstreams:
       - {name: core, url: "http://e2e:e2e-secret@bitcoind:18443", timeout: 60s}

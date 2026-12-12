@@ -21,7 +21,8 @@ import (
 )
 
 type chaos struct {
-	Mode        string   `json:"mode"`        // ok | fail | ratelimit | hang
+	Mode        string   `json:"mode"`        // ok | fail | ratelimit | hang | quota | status
+	Status      int      `json:"status"`      // HTTP status for mode "status"
 	RetryAfter  int      `json:"retry_after"` // seconds, for ratelimit
 	DelayMs     int      `json:"delay_ms"`
 	Unsupported []string `json:"unsupported"`
@@ -77,6 +78,12 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case "hang":
 		<-r.Context().Done()
+		return
+	case "status":
+		http.Error(w, "chaos: invalid address", c.Status)
+		return
+	case "quota":
+		writeJSON(w, map[string]any{"jsonrpc": "2.0", "id": 1, "error": map[string]any{"code": -32003, "message": "daily request limit reached"}})
 		return
 	}
 

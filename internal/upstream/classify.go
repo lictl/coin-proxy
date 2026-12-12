@@ -24,8 +24,11 @@ const (
 	Unsupported
 	// CannotServe: healthy node, but it lacks the data (pruned, no txindex…).
 	CannotServe
-	// RateLimited: 429 or a rate/quota error.
+	// RateLimited: 429 or a short-term rate error.
 	RateLimited
+	// QuotaExceeded: a periodic (daily/monthly) allowance is used up; the
+	// upstream is skipped until its quota window resets.
+	QuotaExceeded
 	// Failure: transport error, 5xx, garbage, auth failure.
 	Failure
 	// Aborted: the client went away; not the upstream's fault.
@@ -33,7 +36,7 @@ const (
 )
 
 func (k Kind) String() string {
-	return [...]string{"ok", "unsupported", "cannot_serve", "rate_limited", "failure", "aborted"}[k]
+	return [...]string{"ok", "unsupported", "cannot_serve", "rate_limited", "quota_exceeded", "failure", "aborted"}[k]
 }
 
 // Outcome describes a round trip.
@@ -42,11 +45,16 @@ type Outcome struct {
 	Status     int
 	RetryAfter time.Duration
 	Msg        string
+	// Policy marks a CannotServe produced by retry_on_status.
+	Policy bool
 }
 
 var (
 	unsupportedRe = regexp.MustCompile(`(?i)\bmethod\b.{0,80}\b(not (found|supported|available|allowed|enabled|whitelisted)|does not exist|is not available|unsupported|disabled|blocked|forbidden)|unsupported method|not whitelisted|api ?key .{0,40}not (have|allowed)`)
-	rateLimitRe   = regexp.MustCompile(`(?i)rate.?limit|too many requests|request limit|limit (reached|exceeded)|exceeded .{0,40}(limit|quota|capacity)|quota|credits? (exhausted|exceeded)|throttl|capacity exceeded|daily request count`)
+	rateLimitRe   = regexp.MustCompile(`(?i)rate.?limit|too many requests|request limit|limit (reached|exceeded)|exceeded .{0,40}(limit|capacity)|throttl|capacity exceeded`)
+	// quotaRe recognises periodic-allowance exhaustion. It is checked
+	// before rateLimitRe, so "daily request limit reached" is a quota.
+	quotaRe = regexp.MustCompile(`(?i)\b(daily|monthly|per.?day|per.?month)\b.{0,40}\b(limit|quota|requests?|credits?|allowance|count)\b|\b(limit|quota|allowance)\b.{0,40}\b(daily|monthly|per.?day|per.?month|for (the|this) (day|month))\b|quota (exceeded|exhausted|reached|limit)|exceeded .{0,40}quota|out of quota|credits? (exhausted|depleted|exceeded)|out of credits|insufficient credits`)
 )
 
 // ClassifyRPCError maps a JSON-RPC error to an outcome kind.
@@ -67,6 +75,8 @@ func ClassifyRPCError(spec *chain.Spec, e *jsonrpc.Error) Kind {
 	switch {
 	case e.Code == -32601:
 		return Unsupported
+	case quotaRe.MatchString(msg):
+		return QuotaExceeded
 	case e.Code == -32005 || e.Code == 429 || rateLimitRe.MatchString(msg):
 		return RateLimited
 	case unsupportedRe.MatchString(msg):
@@ -95,6 +105,9 @@ func ClassifyHTTP(status int, hdr http.Header, err error, aborted bool) (Outcome
 // ClassifyJSONRPC classifies a single (non-batch) JSON-RPC round trip.
 func ClassifyJSONRPC(spec *chain.Spec, status int, body []byte, hdr http.Header, err error, aborted bool) (Outcome, *jsonrpc.Response) {
 	if o, done := ClassifyHTTP(status, hdr, err, aborted); done {
+		if o.Kind == RateLimited && quotaRe.Match(body) {
+			o.Kind, o.Msg = QuotaExceeded, httpMsg(status, body)
+		}
 		return o, nil
 	}
 	resp, ok := jsonrpc.ParseResponse(body)
@@ -119,13 +132,21 @@ func ClassifyJSONRPC(spec *chain.Spec, status int, body []byte, hdr http.Header,
 // back to the client as-is.
 func ClassifyREST(status int, body []byte, hdr http.Header, err error, aborted bool) Outcome {
 	if o, done := ClassifyHTTP(status, hdr, err, aborted); done {
+		if o.Kind == RateLimited && quotaRe.Match(body) {
+			o.Kind, o.Msg = QuotaExceeded, httpMsg(status, body)
+		}
 		return o
 	}
 	if status >= 500 {
 		return Outcome{Kind: Failure, Status: status, Msg: httpMsg(status, body)}
 	}
-	if (status == 401 || status == 403) && rateLimitRe.Match(body) {
-		return Outcome{Kind: RateLimited, Status: status, Msg: httpMsg(status, body)}
+	if status == 401 || status == 402 || status == 403 {
+		switch {
+		case quotaRe.Match(body):
+			return Outcome{Kind: QuotaExceeded, Status: status, Msg: httpMsg(status, body)}
+		case rateLimitRe.Match(body):
+			return Outcome{Kind: RateLimited, Status: status, Msg: httpMsg(status, body)}
+		}
 	}
 	return Outcome{Kind: OK, Status: status}
 }

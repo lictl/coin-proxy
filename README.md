@@ -90,7 +90,10 @@ Public listener (`server.listen`, default `:8545`):
 |--------|--------------------------|----------------------------------------------------|
 | POST   | `/{chain}`               | JSON-RPC, single call or batch                     |
 | any    | `/{chain}/rest/{path…}`  | REST passthrough to `protocol: rest` upstreams     |
+| POST   | `/{chain}/broadcast`     | submit a raw transaction to several upstreams      |
 | GET    | `/healthz`               | liveness and healthy upstream count per chain      |
+
+Cacheable answers carry `X-Cache: hit` or `miss`.
 
 Admin listener (`admin.listen`, default `127.0.0.1:9545`, optional bearer
 `admin.token`):
@@ -101,6 +104,7 @@ Admin listener (`admin.listen`, default `127.0.0.1:9545`, optional bearer
 | GET    | `/admin/status`                                     | live state of every upstream      |
 | GET    | `/admin/config`                                     | active config (secrets redacted)  |
 | POST   | `/admin/reload`                                     | reload the config file            |
+| POST   | `/admin/cache/flush`                                | empty the cache (`?chain=` for one) |
 | POST   | `/admin/chains/{chain}/upstreams`                   | add or replace an upstream (JSON or YAML body) |
 | DELETE | `/admin/chains/{chain}/upstreams/{name}`            | remove an upstream                |
 | POST   | `/admin/chains/{chain}/upstreams/{name}/{action}`   | `enable`, `disable` or `reset`    |
@@ -137,10 +141,110 @@ Upstream options:
 | `health_path`   | chain default | REST health path |
 | `probe_methods` | `true`  | probe optional methods at startup and every `unsupported_ttl` |
 | `disabled`      | `false` | start disabled |
+| `retry_on_status` | –     | 4xx codes that are this provider's quirk, not the answer (see below) |
+| `quota`         | `{period: 24h}` | `{period, calls, error_patterns}` (see below) |
 
 Chain options: `name` (URL path), `kind` (`evm`, `solana` or `bitcoin`),
 `chain_id` / `genesis_hash` / `network` (identity checks), `max_block_lag`
-(defaults: evm 5, solana 50, bitcoin 1), `max_attempts`.
+(defaults: evm 5, solana 50, bitcoin 1), `max_attempts`, `cache` and
+`broadcast` (below).
+
+### Provider quirks: `retry_on_status`
+
+Some providers answer a valid request with a 4xx, for example HTTP 400 for
+addresses they cannot parse. List those codes and the proxy retries the
+call on another upstream. The quirky upstream is not penalised: its
+health, error rate and breaker are untouched, and the rejections show up
+as `policy_rejections_total` and `last_policy_rejection` in
+`/admin/status`. Without the option, a 4xx is passed to the client.
+
+```yaml
+- {name: picky-esplora, url: https://…/api, retry_on_status: [400]}
+```
+
+### Daily and monthly quotas
+
+Paid plans often have a periodic allowance besides a rate limit. When an
+upstream reports that its allowance is used up (for example
+`-32003 daily request limit reached`, "monthly capacity limit exceeded",
+"credits exhausted", or your own `error_patterns`), the proxy stops
+using it, health probes included, until the quota window resets. Other
+upstreams take its traffic. This differs from a 429, which only causes a
+short cooldown.
+
+```yaml
+quota:
+  period: monthly        # or a duration such as 24h (resets 00:00 UTC)
+  calls: 3000000         # optional: stop before the provider says so
+  error_patterns: ["plan allowance used"]
+```
+
+Every round trip counts (probes too; batch items count individually).
+`/admin/status` shows `used`, `remaining`, `reset_at` and
+`learned_limit` (usage when the quota last ran out), and `/metrics` has
+`coinproxy_upstream_quota_used` and `coinproxy_upstream_quota_remaining`.
+Counters live in memory and restart from zero with the process.
+
+### Broadcast fan-out
+
+`POST /{chain}/broadcast` sends a raw transaction to several upstreams at
+once and answers as soon as one accepts it:
+
+```bash
+curl -s localhost:8545/btc/broadcast -d 0200000001…
+```
+```json
+{"txid": "65ee…", "upstream": "core", "accepted_by": ["core"], "pending": ["publicnode"]}
+```
+
+- Body: hex for bitcoin and evm; base64 (or `?encoding=base58`) for
+  Solana; or JSON `{"tx": "...", "encoding": "..."}`.
+- An "already known" answer (`txn-already-in-mempool`, "outputs already
+  in utxo set", `already known`, …) counts as success; the txid is then
+  computed by the proxy from the raw transaction.
+- Upstreams still sending when the answer goes out finish in the
+  background so the transaction keeps propagating.
+- Status: 200 accepted, 422 refused by the network (`rejected_by` has the
+  reasons), 502/503 no upstream could take it.
+- Bitcoin Esplora upstreams receive it through `POST /tx`.
+
+```yaml
+broadcast:
+  fanout: 0            # upstreams per broadcast, best first; 0 = all
+  intercept_rpc: true  # also fan out sendrawtransaction /
+                       # eth_sendRawTransaction / sendTransaction and
+                       # Esplora POST /rest/tx
+```
+
+Every upstream you fan out to sees the transaction. Use `fanout` to limit
+that.
+
+### Response cache
+
+```yaml
+cache:
+  enabled: true
+  max_bytes: 67108864      # LRU budget (default 64 MiB)
+  max_entry_bytes: 2097152 # larger answers are not cached (default 2 MiB)
+  safe_depth: 6            # blocks below head treated as final (bitcoin 6, evm 64)
+  tx_hex_ttl: 10m
+  history_ttl: 2m
+  address_ttl: 0           # mutable address views; 0 = never cached
+```
+
+The cache only keeps answers that cannot change. Answers with a moving
+field are never cached, even for old data. Identical concurrent requests
+for a cacheable resource share one upstream call, and a hit uses no
+rate-limit token or quota.
+
+| Chain | Cached until evicted | Cached with a TTL | Never |
+|-------|---------------------|-------------------|-------|
+| bitcoin RPC | `getblock` verbosity 0, `getblockheader` false, `getrawtransaction` with a block hash, `getblockhash` ≥ `safe_depth` deep | `getrawtransaction` hex without block hash (`tx_hex_ttl`: witness data can still change before confirmation) | verbose `getblock` / `getrawtransaction` (they include `confirmations`), `getblockcount`, mempool calls |
+| Esplora REST | `/block/{hash}[/header\|raw\|txids\|txs…]`, `/tx/{id}` once ≥ `safe_depth` deep, `/block-height/{h}` ≥ `safe_depth` deep | `/tx/{id}/hex\|raw` (`tx_hex_ttl`), `/address/{a}/txs/chain/{cursor}` (`history_ttl`), other address views (`address_ttl`, off by default) | `/tx/{id}` unconfirmed or shallow, `/tx/{id}/status`, `/outspend(s)`, `/block/{hash}/status`, tip and mempool endpoints, requests with a query string |
+| evm | `eth_chainId`, `eth_getBlockByHash`, `eth_getTransactionByBlockHashAndIndex`, `eth_getBlockByNumber` with a number ≥ `safe_depth` deep, tx and receipt by hash once ≥ `safe_depth` deep | – | block tags (`latest`, `safe`, …), everything else |
+| solana | `getGenesisHash`, `getTransaction` / `getBlock` at `finalized` commitment (the default) | – | other commitments, everything else |
+
+Only successful, non-null answers are cached.
 
 ## Errors returned by the proxy
 
@@ -198,7 +302,9 @@ upstream capabilities at runtime instead of relying on a central spec.
 ## Not yet supported
 
 - WebSocket subscriptions (`eth_subscribe`, Solana `*Subscribe`)
-- Response caching and request hedging
+- Request hedging
+- Combining Esplora address-history pages (pages must be fetched one after
+  another, so it saves client round trips but not upstream calls)
 - Persisting admin API edits back to the config file
 
 ## License

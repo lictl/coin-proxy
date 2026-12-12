@@ -46,6 +46,45 @@ type Spec struct {
 	CannotServe     *regexp.Regexp
 	CannotServeCode map[int]bool
 	ProbeMethods    []ProbeMethod
+
+	// Broadcast support.
+	SendMethod string
+	// AlreadyKnown matches "this transaction is already accepted" errors,
+	// which a broadcast treats as success.
+	AlreadyKnown *regexp.Regexp
+	// SendParams builds SendMethod params for a raw transaction.
+	SendParams func(tx, encoding string) json.RawMessage
+	// TxID derives the transaction id from a raw transaction.
+	TxID func(tx, encoding string) (string, error)
+}
+
+// RawTxFromParams extracts the raw transaction and its encoding from a
+// client's SendMethod params.
+func (s *Spec) RawTxFromParams(params json.RawMessage) (tx, encoding string, err error) {
+	var arr []json.RawMessage
+	if err := json.Unmarshal(params, &arr); err != nil || len(arr) == 0 {
+		return "", "", fmt.Errorf("%s: expected params [rawTx, ...]", s.SendMethod)
+	}
+	if err := json.Unmarshal(arr[0], &tx); err != nil {
+		return "", "", fmt.Errorf("%s: raw transaction must be a string", s.SendMethod)
+	}
+	if s.Kind == Solana {
+		encoding = "base58" // the Solana RPC default
+		if len(arr) > 1 {
+			var opt struct {
+				Encoding string `json:"encoding"`
+			}
+			if json.Unmarshal(arr[1], &opt) == nil && opt.Encoding != "" {
+				encoding = opt.Encoding
+			}
+		}
+	}
+	return tx, encoding, nil
+}
+
+func stringParams(tx string) json.RawMessage {
+	b, _ := json.Marshal([]string{tx})
+	return b
 }
 
 // For returns the spec for a kind.
@@ -85,6 +124,10 @@ var evmSpec = &Spec{
 		}
 		return nil
 	},
+	SendMethod:   "eth_sendRawTransaction",
+	AlreadyKnown: regexp.MustCompile(`(?i)already known|known transaction|already imported|already exists`),
+	SendParams:   func(tx, _ string) json.RawMessage { return stringParams(tx) },
+	TxID:         func(tx, _ string) (string, error) { return EVMTxHash(tx) },
 	ProbeMethods: []ProbeMethod{
 		{"debug_traceTransaction", "[" + zeroHash + "]"},
 		{"trace_transaction", "[" + zeroHash + "]"},
@@ -101,7 +144,17 @@ var solanaSpec = &Spec{
 	DefaultMaxLag:   50,
 	CannotServe:     regexp.MustCompile(`(?i)not available from this node|long-term storage|block not available|minimum context slot|first available block`),
 	CannotServeCode: map[int]bool{-32004: true, -32007: true, -32009: true, -32011: true, -32014: true, -32016: true},
-	IdentityMethod:  "getGenesisHash",
+	SendMethod:      "sendTransaction",
+	AlreadyKnown:    regexp.MustCompile(`(?i)already been processed|AlreadyProcessed`),
+	SendParams: func(tx, encoding string) json.RawMessage {
+		if encoding == "" {
+			encoding = "base64"
+		}
+		b, _ := json.Marshal([]any{tx, map[string]string{"encoding": encoding}})
+		return b
+	},
+	TxID:           SolanaSignature,
+	IdentityMethod: "getGenesisHash",
 	CheckIdentity: func(res json.RawMessage, c config.Chain) error {
 		if c.GenesisHash == "" {
 			return nil
@@ -125,6 +178,10 @@ var bitcoinSpec = &Spec{
 	ParseRESTHeight: func(b []byte) (uint64, error) { return strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64) },
 	DefaultMaxLag:   1,
 	CannotServe:     regexp.MustCompile(`(?i)txindex|pruned|block not available|not found on disk`),
+	SendMethod:      "sendrawtransaction",
+	AlreadyKnown:    regexp.MustCompile(`(?i)txn-already-in-mempool|txn-already-known|already in (the )?block ?chain|transaction already exists|outputs already in utxo set`),
+	SendParams:      func(tx, _ string) json.RawMessage { return stringParams(tx) },
+	TxID:            func(tx, _ string) (string, error) { return BitcoinTxID(tx) },
 	IdentityMethod:  "getblockchaininfo",
 	CheckIdentity: func(res json.RawMessage, c config.Chain) error {
 		if c.Network == "" {

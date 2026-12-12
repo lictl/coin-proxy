@@ -55,7 +55,53 @@ type Chain struct {
 	Network     string     `yaml:"network" json:"network,omitempty"`
 	MaxBlockLag uint64     `yaml:"max_block_lag" json:"max_block_lag,omitempty"`
 	MaxAttempts int        `yaml:"max_attempts" json:"max_attempts,omitempty"`
+	Cache       Cache      `yaml:"cache" json:"cache"`
+	Broadcast   Broadcast  `yaml:"broadcast" json:"broadcast"`
 	Upstreams   []Upstream `yaml:"upstreams" json:"upstreams"`
+}
+
+// Cache configures the per-chain response cache. Only answers that cannot
+// change are cached forever; a few append-only or practically-stable
+// answers get a TTL. See README "Response cache" for the exact rules.
+type Cache struct {
+	Enabled       bool  `yaml:"enabled" json:"enabled"`
+	MaxBytes      int64 `yaml:"max_bytes" json:"max_bytes,omitempty"`
+	MaxEntryBytes int64 `yaml:"max_entry_bytes" json:"max_entry_bytes,omitempty"`
+	// SafeDepth: data at least this many blocks below the head is treated
+	// as final (reorg-safe). Defaults: bitcoin 6, evm 64.
+	SafeDepth uint64 `yaml:"safe_depth" json:"safe_depth,omitempty"`
+	// TxHexTTL: raw tx hex whose confirmation state is unknown (Esplora
+	// /tx/{id}/hex, getrawtransaction without blockhash). The txid fixes
+	// the content except for witness malleation before confirmation.
+	TxHexTTL time.Duration `yaml:"tx_hex_ttl" json:"tx_hex_ttl,omitempty"`
+	// HistoryTTL: Esplora /address/{a}/txs/chain/{cursor} pages (older
+	// history below a cursor; changes only on reorg).
+	HistoryTTL time.Duration `yaml:"history_ttl" json:"history_ttl,omitempty"`
+	// AddressTTL: mutable address views (/address/{a}, /txs, /utxo,
+	// /txs/mempool). 0 disables caching them.
+	AddressTTL time.Duration `yaml:"address_ttl" json:"address_ttl,omitempty"`
+}
+
+// Broadcast configures transaction submission fan-out.
+type Broadcast struct {
+	// Fanout: how many upstreams receive each broadcast, best first.
+	// 0 means all usable upstreams.
+	Fanout int `yaml:"fanout" json:"fanout,omitempty"`
+	// InterceptRPC also fans out the chain's JSON-RPC send method
+	// (sendrawtransaction, eth_sendRawTransaction, sendTransaction).
+	InterceptRPC bool `yaml:"intercept_rpc" json:"intercept_rpc,omitempty"`
+}
+
+// Quota is a periodic call allowance (e.g. a daily plan limit).
+type Quota struct {
+	// Period: a duration such as "24h" (windows are whole multiples of it
+	// counted in UTC, so "24h" resets at 00:00 UTC), or "monthly" (1st of
+	// the month, UTC). Default 24h.
+	Period string `yaml:"period" json:"period,omitempty"`
+	// Calls: allowance per period; 0 = unknown (only learned from errors).
+	Calls int64 `yaml:"calls" json:"calls,omitempty"`
+	// ErrorPatterns: extra regular expressions that mark quota exhaustion.
+	ErrorPatterns []string `yaml:"error_patterns" json:"error_patterns,omitempty"`
 }
 
 // Upstream is one node/provider endpoint.
@@ -76,6 +122,11 @@ type Upstream struct {
 	HealthPath   string        `yaml:"health_path" json:"health_path,omitempty"`
 	ProbeMethods *bool         `yaml:"probe_methods" json:"probe_methods,omitempty"`
 	Disabled     bool          `yaml:"disabled" json:"disabled,omitempty"`
+	// RetryOnStatus: HTTP statuses that are this provider's policy answer
+	// rather than the truth (e.g. 400 for addresses it cannot parse). They
+	// are retried on another upstream without penalising this one.
+	RetryOnStatus []int `yaml:"retry_on_status" json:"retry_on_status,omitempty"`
+	Quota         Quota `yaml:"quota" json:"quota,omitempty"`
 }
 
 // RateLimit is a token bucket. RPS 0 means "unknown": the proxy learns a
@@ -194,9 +245,33 @@ func (c *Config) ApplyDefaults() {
 		if ch.MaxAttempts == 0 {
 			ch.MaxAttempts = d.MaxAttempts
 		}
+		ch.Cache.applyDefaults(ch.Kind)
 		for j := range ch.Upstreams {
 			ch.Upstreams[j].ApplyDefaults(d)
 		}
+	}
+}
+
+func (c *Cache) applyDefaults(kind string) {
+	if c.MaxBytes == 0 {
+		c.MaxBytes = 64 << 20
+	}
+	if c.MaxEntryBytes == 0 {
+		c.MaxEntryBytes = 2 << 20
+	}
+	if c.SafeDepth == 0 {
+		switch kind {
+		case "bitcoin":
+			c.SafeDepth = 6
+		default:
+			c.SafeDepth = 64
+		}
+	}
+	if c.TxHexTTL == 0 {
+		c.TxHexTTL = 10 * time.Minute
+	}
+	if c.HistoryTTL == 0 {
+		c.HistoryTTL = 2 * time.Minute
 	}
 }
 
@@ -219,6 +294,9 @@ func (u *Upstream) ApplyDefaults(d *Defaults) {
 	if u.Timeout == 0 {
 		u.Timeout = d.UpstreamTimeout
 	}
+	if u.Quota.Period == "" {
+		u.Quota.Period = "24h"
+	}
 }
 
 // Validate checks the configuration for mistakes.
@@ -239,6 +317,12 @@ func (c *Config) Validate() error {
 		case "evm", "solana", "bitcoin":
 		default:
 			return fmt.Errorf("chain %q: kind must be evm, solana or bitcoin, got %q", ch.Name, ch.Kind)
+		}
+		if ch.Broadcast.Fanout < 0 {
+			return fmt.Errorf("chain %q: broadcast.fanout must not be negative", ch.Name)
+		}
+		if ch.Cache.MaxBytes < 0 || ch.Cache.MaxEntryBytes < 0 || ch.Cache.AddressTTL < 0 {
+			return fmt.Errorf("chain %q: cache sizes and TTLs must not be negative", ch.Name)
 		}
 		ups := map[string]bool{}
 		for _, u := range ch.Upstreams {
@@ -276,7 +360,59 @@ func (u *Upstream) Validate() error {
 	if u.RateLimit.RPS < 0 || u.RateLimit.Burst < 0 {
 		return fmt.Errorf("upstream %q: rate_limit must not be negative", u.Name)
 	}
+	for _, st := range u.RetryOnStatus {
+		if st < 400 || st > 499 || st == 429 {
+			return fmt.Errorf("upstream %q: retry_on_status accepts 4xx codes other than 429, got %d", u.Name, st)
+		}
+	}
+	if _, err := ParsePeriod(u.Quota.Period); err != nil {
+		return fmt.Errorf("upstream %q: quota.period: %w", u.Name, err)
+	}
+	if u.Quota.Calls < 0 {
+		return fmt.Errorf("upstream %q: quota.calls must not be negative", u.Name)
+	}
+	for _, p := range u.Quota.ErrorPatterns {
+		if _, err := regexp.Compile(p); err != nil {
+			return fmt.Errorf("upstream %q: quota.error_patterns: %w", u.Name, err)
+		}
+	}
 	return nil
+}
+
+// Period is a quota window: fixed-length (aligned like time.Truncate, so
+// whole days start at 00:00 UTC) or a calendar month in UTC.
+type Period struct {
+	Every   time.Duration
+	Monthly bool
+}
+
+// ParsePeriod parses "monthly" or a Go duration of at least one minute.
+func ParsePeriod(s string) (Period, error) {
+	if s == "" {
+		return Period{Every: 24 * time.Hour}, nil
+	}
+	if strings.EqualFold(s, "monthly") {
+		return Period{Monthly: true}, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return Period{}, err
+	}
+	if d < time.Minute {
+		return Period{}, fmt.Errorf("period must be at least 1m, got %s", d)
+	}
+	return Period{Every: d}, nil
+}
+
+// Window returns the start and end of the window containing t.
+func (p Period) Window(t time.Time) (time.Time, time.Time) {
+	t = t.UTC()
+	if p.Monthly {
+		start := time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, time.UTC)
+		return start, start.AddDate(0, 1, 0)
+	}
+	start := t.Truncate(p.Every)
+	return start, start.Add(p.Every)
 }
 
 // RedactURL hides credentials and API keys: only scheme and host remain.

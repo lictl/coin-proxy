@@ -14,6 +14,8 @@ import (
 	"net/http"
 	"path"
 	"reflect"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -88,16 +90,28 @@ type Upstream struct {
 	height         uint64
 	heightAt       time.Time
 	batch          tri
+	batchAt        time.Time // when batch support was last learned
 	unsupported    map[string]time.Time
 	methodsProbeAt time.Time
 	lastErr        string
 	lastErrAt      time.Time
 	window         rateWindow
 
+	// Periodic quota.
+	quotaPeriod  config.Period
+	quotaExtra   *regexp.Regexp
+	quotaStart   time.Time // start of the current window
+	quotaUsed    int64     // round trips in the current window
+	quotaUntil   time.Time // exhausted until (window end)
+	quotaLearned int64     // usage when the quota last ran out
+
+	lastRejection string
+
 	inflight    atomic.Int64
 	total       atomic.Uint64
 	failures    atomic.Uint64
 	rateLimited atomic.Uint64
+	rejected    atomic.Uint64
 }
 
 // New builds an upstream from config.
@@ -127,6 +141,18 @@ func New(chainName string, cfg config.Upstream, spec *chain.Spec, opts Options, 
 	// An explicit protocol is usable before the first probe finishes.
 	u.probed = cfg.Protocol != ProtoAuto
 	u.adminDisabled = cfg.Disabled
+	// Validated by config; fall back to daily if called with raw input.
+	if p, err := config.ParsePeriod(cfg.Quota.Period); err == nil {
+		u.quotaPeriod = p
+	} else {
+		u.quotaPeriod = config.Period{Every: 24 * time.Hour}
+	}
+	if len(cfg.Quota.ErrorPatterns) > 0 {
+		if re, err := regexp.Compile("(?i)" + strings.Join(cfg.Quota.ErrorPatterns, "|")); err == nil {
+			u.quotaExtra = re
+		}
+	}
+	u.quotaStart, _ = u.quotaPeriod.Window(time.Now())
 	return u
 }
 
@@ -177,7 +203,7 @@ func (u *Upstream) Usable(method, proto string, now time.Time) bool {
 	if u.adminDisabled || u.identityErr != "" || !u.probed || u.protocol != proto {
 		return false
 	}
-	if now.Before(u.cooldownUntil) {
+	if now.Before(u.cooldownUntil) || u.quotaExhaustedLocked(now) {
 		return false
 	}
 	if u.open && (now.Before(u.openUntil) || u.halfOpenBusy) {
@@ -190,6 +216,52 @@ func (u *Upstream) Usable(method, proto string, now time.Time) bool {
 		delete(u.unsupported, method)
 	}
 	return true
+}
+
+// rollQuotaLocked starts a new quota window when the current one ended.
+func (u *Upstream) rollQuotaLocked(now time.Time) {
+	start, _ := u.quotaPeriod.Window(now)
+	if !start.Equal(u.quotaStart) {
+		u.quotaStart, u.quotaUsed = start, 0
+	}
+}
+
+// quotaExhaustedLocked reports whether the quota is used up for now.
+func (u *Upstream) quotaExhaustedLocked(now time.Time) bool {
+	u.rollQuotaLocked(now)
+	if now.Before(u.quotaUntil) {
+		return true
+	}
+	return u.Cfg.Quota.Calls > 0 && u.quotaUsed >= u.Cfg.Quota.Calls
+}
+
+// AddQuotaUsage records extra billable calls (e.g. batch items beyond the
+// first, which most providers bill individually).
+func (u *Upstream) AddQuotaUsage(n int64) {
+	if n <= 0 {
+		return
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.rollQuotaLocked(time.Now())
+	u.quotaUsed += n
+}
+
+// Adjust applies this upstream's own rules to a classified outcome:
+// retry_on_status policy answers and extra quota error patterns.
+func (u *Upstream) Adjust(o Outcome, body []byte) Outcome {
+	switch o.Kind {
+	case Aborted, QuotaExceeded:
+		return o
+	case OK, Unsupported, CannotServe, RateLimited, Failure:
+	}
+	if u.quotaExtra != nil && (o.Kind != OK || o.Status >= 400 || o.Msg != "") && u.quotaExtra.Match(body) {
+		return Outcome{Kind: QuotaExceeded, Status: o.Status, Msg: "quota error pattern: " + o.Msg}
+	}
+	if o.Status != 0 && o.Kind != RateLimited && slices.Contains(u.Cfg.RetryOnStatus, o.Status) {
+		return Outcome{Kind: CannotServe, Status: o.Status, Policy: true, Msg: fmt.Sprintf("policy answer: http %d", o.Status)}
+	}
+	return o
 }
 
 // SupportsBatch reports whether batches can be sent as a single request.
@@ -211,6 +283,7 @@ func (u *Upstream) SetBatchSupport(ok bool) {
 	} else {
 		u.batch = no
 	}
+	u.batchAt = time.Now()
 }
 
 // Begin starts an attempt. With an open circuit whose cooldown elapsed, only
@@ -277,6 +350,14 @@ func (u *Upstream) record(method string, o Outcome, latency time.Duration, now t
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	if o.Kind != Aborted {
+		u.rollQuotaLocked(now)
+		u.quotaUsed++
+	}
+	if o.Policy {
+		u.rejected.Add(1)
+		u.lastRejection = o.Msg
+	}
 	switch o.Kind {
 	case Aborted:
 		if u.open {
@@ -313,6 +394,14 @@ func (u *Upstream) record(method string, o Outcome, latency time.Duration, now t
 		u.aimdDecrease(now)
 		u.setErr(o.Msg, now)
 		u.log.Warn("upstream rate limited", "cooldown", d, "rps", u.limitString())
+	case QuotaExceeded:
+		_, end := u.quotaPeriod.Window(now)
+		u.quotaUntil = end
+		u.quotaLearned = u.quotaUsed
+		// It answered: not a health failure.
+		u.open, u.halfOpenBusy, u.consecFails = false, false, 0
+		u.setErr(o.Msg, now)
+		u.log.Warn("upstream quota exhausted", "until", end, "calls_this_window", u.quotaUsed)
 	case Failure:
 		u.failures.Add(1)
 		u.errRate = u.errRate*(1-ewmaAlpha) + ewmaAlpha
@@ -400,6 +489,12 @@ func (u *Upstream) limitString() string {
 	return fmt.Sprintf("%.2f", float64(l))
 }
 
+// Note records an outcome learned outside an attempt (e.g. one item of a
+// batch answer).
+func (u *Upstream) Note(method string, o Outcome) {
+	u.record(method, o, 0, time.Now())
+}
+
 // MarkUnsupported records that method is not offered by this upstream.
 func (u *Upstream) MarkUnsupported(method, reason string) {
 	u.record(method, Outcome{Kind: Unsupported, Msg: reason}, 0, time.Now())
@@ -418,6 +513,7 @@ func (u *Upstream) Reset() {
 	defer u.mu.Unlock()
 	u.open, u.halfOpenBusy, u.breakerBackoff, u.consecFails = false, false, 0, 0
 	u.cooldownUntil, u.rlBackoff = time.Time{}, 0
+	u.quotaUntil = time.Time{}
 	u.unsupported = map[string]time.Time{}
 	u.errRate = 0
 	now := time.Now()
@@ -504,6 +600,20 @@ type Status struct {
 	LastErrorAt   time.Time `json:"last_error_at,omitzero"`
 	CooldownUntil time.Time `json:"cooldown_until,omitzero"`
 	OpenUntil     time.Time `json:"circuit_open_until,omitzero"`
+	Quota         Quota     `json:"quota"`
+	Rejections    uint64    `json:"policy_rejections_total"`
+	LastRejection string    `json:"last_policy_rejection,omitempty"`
+}
+
+// Quota is the quota part of Status.
+type Quota struct {
+	Period    string    `json:"period"`
+	Used      int64     `json:"used"`
+	Limit     int64     `json:"limit,omitempty"`
+	Remaining *int64    `json:"remaining,omitempty"`
+	Learned   int64     `json:"learned_limit,omitempty"` // usage when it last ran out
+	ResetAt   time.Time `json:"reset_at"`
+	Exhausted bool      `json:"exhausted"`
 }
 
 // State is a short label for metrics and status.
@@ -527,6 +637,8 @@ func (u *Upstream) stateLocked(now time.Time) string {
 		return "circuit_open"
 	case u.open:
 		return "half_open"
+	case u.quotaExhaustedLocked(now):
+		return "quota_exhausted"
 	case now.Before(u.cooldownUntil):
 		return "rate_limited"
 	}
@@ -555,12 +667,36 @@ func (u *Upstream) Snapshot(now time.Time) Status {
 	if u.open {
 		s.OpenUntil = u.openUntil
 	}
+	s.Quota = u.quotaLocked(now)
+	s.Rejections, s.LastRejection = u.rejected.Load(), u.lastRejection
 	for m, until := range u.unsupported {
 		if now.Before(until) {
 			s.Unsupported = append(s.Unsupported, m)
 		}
 	}
 	return s
+}
+
+func (u *Upstream) quotaLocked(now time.Time) Quota {
+	exhausted := u.quotaExhaustedLocked(now)
+	_, end := u.quotaPeriod.Window(now)
+	q := Quota{Period: u.Cfg.Quota.Period, Used: u.quotaUsed, Limit: u.Cfg.Quota.Calls,
+		Learned: u.quotaLearned, ResetAt: end, Exhausted: exhausted}
+	if q.Limit > 0 {
+		r := max(0, q.Limit-q.Used)
+		if exhausted {
+			r = 0
+		}
+		q.Remaining = &r
+	}
+	return q
+}
+
+// QuotaSnapshot returns the quota state.
+func (u *Upstream) QuotaSnapshot(now time.Time) Quota {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.quotaLocked(now)
 }
 
 // EffectiveRPS returns the current limiter rate, or -1 when unlimited.

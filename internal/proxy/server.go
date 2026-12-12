@@ -46,6 +46,7 @@ func PublicHandler(m *Manager) http.Handler {
 	mux.HandleFunc("POST /{chain}", func(w http.ResponseWriter, r *http.Request) { serveJSONRPC(m, w, r) })
 	mux.HandleFunc("POST /{chain}/{$}", func(w http.ResponseWriter, r *http.Request) { serveJSONRPC(m, w, r) })
 	mux.HandleFunc("/{chain}/rest/{path...}", func(w http.ResponseWriter, r *http.Request) { serveREST(m, w, r) })
+	mux.HandleFunc("POST /{chain}/broadcast", func(w http.ResponseWriter, r *http.Request) { serveBroadcast(m, w, r) })
 	return withMiddleware(m, mux)
 }
 
@@ -103,7 +104,10 @@ func serveJSONRPC(m *Manager, w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), m.Config().Server.RequestTimeout)
 	defer cancel()
-	out := rt.HandleJSONRPC(ctx, body)
+	out, info := rt.HandleJSONRPC(ctx, body)
+	if info.Cache != "" {
+		w.Header().Set("X-Cache", info.Cache)
+	}
 	if out == nil {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -128,7 +132,7 @@ func serveREST(m *Manager, w http.ResponseWriter, r *http.Request) {
 	if status == 499 {
 		return
 	}
-	for _, k := range []string{"Content-Type", "Cache-Control", "ETag", "Last-Modified"} {
+	for _, k := range []string{"Content-Type", "Cache-Control", "ETag", "Last-Modified", "X-Cache", "X-Upstream"} {
 		if v := hdr.Get(k); v != "" {
 			w.Header().Set(k, v)
 		}
@@ -144,12 +148,55 @@ func serveREST(m *Manager, w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(rb) //nolint:gosec // G705: relayed API data, served with nosniff + sandbox CSP
 }
 
+// serveBroadcast accepts a raw transaction as the body (hex for bitcoin
+// and evm; base64, or base58 with ?encoding=base58, for solana), or JSON
+// {"tx": "...", "encoding": "..."}.
+func serveBroadcast(m *Manager, w http.ResponseWriter, r *http.Request) {
+	rt := m.Router(r.PathValue("chain"))
+	if rt == nil {
+		http.NotFound(w, r)
+		return
+	}
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request too large"})
+		return
+	}
+	tx, encoding := strings.TrimSpace(string(body)), r.URL.Query().Get("encoding")
+	if strings.HasPrefix(tx, "{") {
+		var req struct {
+			Tx       string `json:"tx"`
+			Encoding string `json:"encoding"`
+		}
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+			return
+		}
+		tx = req.Tx
+		if req.Encoding != "" {
+			encoding = req.Encoding
+		}
+	}
+	if tx == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "empty transaction"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), m.Config().Server.RequestTimeout)
+	defer cancel()
+	res := rt.Broadcast(ctx, tx, encoding, nil)
+	if res.Upstream != "" {
+		w.Header().Set("X-Upstream", res.Upstream)
+	}
+	writeJSON(w, res.Status, res)
+}
+
 // AdminHandler serves operations endpoints:
 //
 //	GET    /metrics
 //	GET    /admin/status
 //	GET    /admin/config                                   (secrets in URLs redacted)
 //	POST   /admin/reload
+//	POST   /admin/cache/flush                              ?chain=name (default: all)
 //	POST   /admin/chains/{chain}/upstreams                 body: upstream config (JSON or YAML)
 //	DELETE /admin/chains/{chain}/upstreams/{name}
 //	POST   /admin/chains/{chain}/upstreams/{name}/{action} action: enable|disable|reset
@@ -179,6 +226,21 @@ func AdminHandler(m *Manager) http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "reloaded"})
+	})
+	mux.HandleFunc("POST /admin/cache/flush", func(w http.ResponseWriter, r *http.Request) {
+		name := r.URL.Query().Get("chain")
+		n := 0
+		for _, rt := range m.Routers() {
+			if name == "" || rt.Name == name {
+				rt.FlushCache()
+				n++
+			}
+		}
+		if n == 0 {
+			adminResult(w, errNotFound)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "flushed", "chains": n})
 	})
 	mux.HandleFunc("POST /admin/chains/{chain}/upstreams", func(w http.ResponseWriter, r *http.Request) {
 		// YAML decoder: accepts JSON or YAML, and durations like "10s".
@@ -240,7 +302,15 @@ func adminResult(w http.ResponseWriter, err error) {
 type ChainStatus struct {
 	Name      string            `json:"name"`
 	Kind      string            `json:"kind"`
+	Head      uint64            `json:"head"`
+	Cache     *CacheStatus      `json:"cache,omitempty"`
 	Upstreams []upstream.Status `json:"upstreams"`
+}
+
+// CacheStatus is the admin view of a chain's cache.
+type CacheStatus struct {
+	Entries int   `json:"entries"`
+	Bytes   int64 `json:"bytes"`
 }
 
 func status(m *Manager) []ChainStatus {
@@ -248,7 +318,11 @@ func status(m *Manager) []ChainStatus {
 	routers := m.Routers()
 	out := make([]ChainStatus, 0, len(routers))
 	for _, r := range routers {
-		cs := ChainStatus{Name: r.Name, Kind: r.Cfg.Kind}
+		cs := ChainStatus{Name: r.Name, Kind: r.Cfg.Kind, Head: r.head(now)}
+		if r.cache != nil {
+			n, b := r.cache.Stats()
+			cs.Cache = &CacheStatus{Entries: n, Bytes: b}
+		}
 		for _, u := range r.Upstreams() {
 			cs.Upstreams = append(cs.Upstreams, u.Snapshot(now))
 		}
@@ -274,12 +348,20 @@ var (
 	descUp     = prometheus.NewDesc("coinproxy_upstream_up", "1 if the upstream is currently selectable.", []string{"chain", "upstream", "state"}, nil)
 	descHeight = prometheus.NewDesc("coinproxy_upstream_height", "Last observed head height/slot.", []string{"chain", "upstream"}, nil)
 	descRPS    = prometheus.NewDesc("coinproxy_upstream_rate_limit_rps", "Current adaptive rate limit (-1 = unlimited).", []string{"chain", "upstream"}, nil)
+	descQUsed  = prometheus.NewDesc("coinproxy_upstream_quota_used", "Calls counted in the current quota window.", []string{"chain", "upstream"}, nil)
+	descQLeft  = prometheus.NewDesc("coinproxy_upstream_quota_remaining", "Calls left in the current window (only with quota.calls).", []string{"chain", "upstream"}, nil)
+	descCacheB = prometheus.NewDesc("coinproxy_cache_bytes", "Bytes held by the response cache.", []string{"chain"}, nil)
+	descCacheN = prometheus.NewDesc("coinproxy_cache_entries", "Entries in the response cache.", []string{"chain"}, nil)
 )
 
 func (c *collector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- descUp
 	ch <- descHeight
 	ch <- descRPS
+	ch <- descQUsed
+	ch <- descQLeft
+	ch <- descCacheB
+	ch <- descCacheN
 }
 
 func (c *collector) Collect(ch chan<- prometheus.Metric) {
@@ -299,6 +381,16 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 			h, _ := u.Height()
 			ch <- prometheus.MustNewConstMetric(descHeight, prometheus.GaugeValue, float64(h), r.Name, u.Name)
 			ch <- prometheus.MustNewConstMetric(descRPS, prometheus.GaugeValue, u.EffectiveRPS(), r.Name, u.Name)
+			q := u.QuotaSnapshot(now)
+			ch <- prometheus.MustNewConstMetric(descQUsed, prometheus.GaugeValue, float64(q.Used), r.Name, u.Name)
+			if q.Remaining != nil {
+				ch <- prometheus.MustNewConstMetric(descQLeft, prometheus.GaugeValue, float64(*q.Remaining), r.Name, u.Name)
+			}
+		}
+		if r.cache != nil {
+			n, b := r.cache.Stats()
+			ch <- prometheus.MustNewConstMetric(descCacheB, prometheus.GaugeValue, float64(b), r.Name)
+			ch <- prometheus.MustNewConstMetric(descCacheN, prometheus.GaugeValue, float64(n), r.Name)
 		}
 	}
 }

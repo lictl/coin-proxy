@@ -35,6 +35,7 @@ chains:
       #   priority: 0
       #   weight: 3
       #   rate_limit: {rps: 25, burst: 50}
+      #   quota: {period: monthly, calls: 3000000}
       - name: publicnode
         url: https://ethereum-rpc.publicnode.com
         priority: 1
@@ -71,6 +72,12 @@ chains:
   - name: btc
     kind: bitcoin
     network: main            # getblockchaininfo.chain must match
+    cache:
+      enabled: true          # immutable blocks/txs; see README "Response cache"
+      history_ttl: 2m
+    broadcast:
+      fanout: 0              # POST /btc/broadcast reaches every upstream
+      intercept_rpc: true    # also sendrawtransaction and POST /btc/rest/tx
     upstreams:
       # Bitcoin Core-style JSON-RPC (POST /btc)
       - name: publicnode
@@ -81,5 +88,6 @@ chains:
       # Esplora REST (GET /btc/rest/...): protocol is auto-detected
       - name: blockstream
         url: https://blockstream.info/api
+        retry_on_status: [400]   # retry addresses this instance rejects
       - name: mempool-space
         url: https://mempool.space/api

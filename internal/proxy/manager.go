@@ -3,11 +3,11 @@ package proxy
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
+	"reflect"
 	"slices"
 	"sync"
 	"time"
@@ -146,7 +146,7 @@ func (m *Manager) applyLocked(cfg *config.Config) error {
 
 func sameChainSettings(a, b config.Chain) bool {
 	a.Upstreams, b.Upstreams = nil, nil
-	return fmt.Sprint(a) == fmt.Sprint(b)
+	return reflect.DeepEqual(a, b)
 }
 
 func (m *Manager) buildUpstreams(cc config.Chain, d config.Defaults, prev []*upstream.Upstream) []*upstream.Upstream {

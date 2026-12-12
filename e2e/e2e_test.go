@@ -501,6 +501,151 @@ func TestBitcoinCredentialsRedacted(t *testing.T) {
 	}
 }
 
+// ---- features from the consumer backlog ----
+
+func postRaw(t *testing.T, path, body string) (int, http.Header, []byte) {
+	t.Helper()
+	resp, err := http.Post(proxyURL+path, "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, resp.Header, b
+}
+
+func TestBitcoinCache(t *testing.T) {
+	admin(t, "POST", "/admin/cache/flush?chain=btc", "")
+	// Make sure there are blocks deep enough to be final.
+	r := rpc(t, "btc", "createwallet", "e2e")
+	if r.Error != nil && !strings.Contains(r.Error.Message, "already") {
+		t.Fatalf("createwallet: %+v", r.Error)
+	}
+	var addr string
+	_ = json.Unmarshal(mustResult(t, "btc", "getnewaddress"), &addr)
+	mustResult(t, "btc", "generatetoaddress", 10, addr)
+	waitState(t, "btc", "core", 10*time.Second, func(s upStatus) bool { return s.Height >= 10 })
+
+	body := `{"jsonrpc":"1.0","id":"c","method":"getblockhash","params":[1]}`
+	_, h1, b1 := postRaw(t, "/btc", body)
+	_, h2, b2 := postRaw(t, "/btc", body)
+	if h1.Get("X-Cache") != "miss" || h2.Get("X-Cache") != "hit" || !bytes.Equal(bytes.TrimSpace(b1), bytes.TrimSpace(b2)) {
+		t.Fatalf("getblockhash: %s/%s\n%s\n%s", h1.Get("X-Cache"), h2.Get("X-Cache"), b1, b2)
+	}
+	var hash string
+	var resp rpcResp
+	_ = json.Unmarshal(b2, &resp)
+	_ = json.Unmarshal(resp.Result, &hash)
+	raw := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"getblock","params":[%q,0]}`, hash)
+	postRaw(t, "/btc", raw)
+	if _, h, _ := postRaw(t, "/btc", raw); h.Get("X-Cache") != "hit" {
+		t.Fatal("raw block not served from cache")
+	}
+	verbose := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"getblock","params":[%q,1]}`, hash)
+	postRaw(t, "/btc", verbose)
+	if _, h, _ := postRaw(t, "/btc", verbose); h.Get("X-Cache") == "hit" {
+		t.Fatal("verbose block (has confirmations) was cached")
+	}
+	if _, h, _ := postRaw(t, "/btc", `{"jsonrpc":"2.0","id":1,"method":"getblockcount"}`); h.Get("X-Cache") != "" {
+		t.Fatal("getblockcount treated as cacheable")
+	}
+	_, b := admin(t, "GET", "/metrics", "")
+	if !bytes.Contains(b, []byte(`coinproxy_cache_requests_total{chain="btc",result="hit"}`)) {
+		t.Fatal("cache hits missing from metrics")
+	}
+}
+
+func TestBitcoinBroadcast(t *testing.T) {
+	r := rpc(t, "btc", "createwallet", "e2e")
+	if r.Error != nil && !strings.Contains(r.Error.Message, "already") {
+		t.Fatalf("createwallet: %+v", r.Error)
+	}
+	var addr string
+	_ = json.Unmarshal(mustResult(t, "btc", "getnewaddress"), &addr)
+	mustResult(t, "btc", "generatetoaddress", 101, addr)
+
+	// Build and sign a tx without sending it.
+	var funded struct {
+		Hex string `json:"hex"`
+	}
+	raw := mustResult(t, "btc", "createrawtransaction", []any{}, []any{map[string]any{addr: 0.5}})
+	var rawHex string
+	_ = json.Unmarshal(raw, &rawHex)
+	if err := json.Unmarshal(mustResult(t, "btc", "fundrawtransaction", rawHex), &funded); err != nil {
+		t.Fatal(err)
+	}
+	var signed struct {
+		Hex      string `json:"hex"`
+		Complete bool   `json:"complete"`
+	}
+	if err := json.Unmarshal(mustResult(t, "btc", "signrawtransactionwithwallet", funded.Hex), &signed); err != nil || !signed.Complete {
+		t.Fatalf("sign: %+v %v", signed, err)
+	}
+	var decoded struct {
+		TxID string `json:"txid"`
+	}
+	_ = json.Unmarshal(mustResult(t, "btc", "decoderawtransaction", signed.Hex), &decoded)
+
+	code, hdr, b := postRaw(t, "/btc/broadcast", signed.Hex)
+	var res struct {
+		TxID     string   `json:"txid"`
+		Upstream string   `json:"upstream"`
+		Known    []string `json:"already_known_by"`
+	}
+	if err := json.Unmarshal(b, &res); err != nil || code != 200 || res.TxID != decoded.TxID || hdr.Get("X-Upstream") != "core" {
+		t.Fatalf("broadcast: %d %s (want txid %s)", code, b, decoded.TxID)
+	}
+
+	// After mining, a rebroadcast is "already known": success, with the
+	// txid computed by the proxy from the raw bytes.
+	mustResult(t, "btc", "generatetoaddress", 1, addr)
+	code, _, b = postRaw(t, "/btc/broadcast", signed.Hex)
+	res = struct {
+		TxID     string   `json:"txid"`
+		Upstream string   `json:"upstream"`
+		Known    []string `json:"already_known_by"`
+	}{}
+	if err := json.Unmarshal(b, &res); err != nil || code != 200 || res.TxID != decoded.TxID || len(res.Known) != 1 {
+		t.Fatalf("rebroadcast: %d %s (want txid %s)", code, b, decoded.TxID)
+	}
+
+	// Intercepted JSON-RPC send of a garbage tx: the node's rejection.
+	r = rpc(t, "btc", "sendrawtransaction", "00")
+	if r.Error == nil || r.Error.Code == -32050 {
+		t.Fatalf("bad tx: %+v", r)
+	}
+}
+
+func TestEVMQuotaExhaustion(t *testing.T) {
+	defer resetChaosA(t)
+	setChaos(t, chaosA, map[string]any{"mode": "quota"})
+	hammer(t, "eth", "eth_blockNumber", 30)
+	waitState(t, "eth", "chaos-a", 10*time.Second, stateIs("quota_exhausted"))
+	// No more traffic, probes included, until the window resets.
+	before := chaosCalls(t, chaosA)
+	hammer(t, "eth", "eth_blockNumber", 30)
+	time.Sleep(5 * time.Second) // > 2 probe intervals
+	if n := chaosCalls(t, chaosA) - before; n != 0 {
+		t.Fatalf("exhausted upstream received %d calls", n)
+	}
+	s, _ := status(t, "eth", "chaos-a")
+	t.Logf("chaos-a: %+v", s)
+}
+
+func TestEVMRetryOnStatus(t *testing.T) {
+	defer resetChaosA(t)
+	setChaos(t, chaosA, map[string]any{"mode": "status", "status": 400})
+	hammer(t, "eth", "eth_blockNumber", 40)
+	s, _ := status(t, "eth", "chaos-a")
+	if s.State != "healthy" {
+		t.Fatalf("policy 400s hurt chaos-a: %+v", s)
+	}
+	_, b := admin(t, "GET", "/admin/status", "")
+	if !bytes.Contains(b, []byte(`"last_policy_rejection": "policy answer: http 400"`)) {
+		t.Fatalf("policy rejections not surfaced: %s", b)
+	}
+}
+
 // ---- operations ----
 
 func TestHotReload(t *testing.T) {

@@ -26,11 +26,23 @@ var (
 		Help: "Client calls by result (ok, error, no_upstream).",
 	}, []string{"chain", "result"})
 
+	// CacheRequests counts cache lookups by result (hit, miss).
+	CacheRequests = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "coinproxy_cache_requests_total",
+		Help: "Response cache lookups by result.",
+	}, []string{"chain", "result"})
+
+	// Broadcasts counts broadcast fan-outs by result.
+	Broadcasts = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "coinproxy_broadcasts_total",
+		Help: "Transaction broadcasts by result (ok, rejected, failed, no_upstream).",
+	}, []string{"chain", "result"})
+
 	// Registry holds all metrics plus collectors registered at startup.
 	Registry = prometheus.NewRegistry()
 )
 
 func init() {
-	Registry.MustRegister(Requests, Latency, ClientRequests,
+	Registry.MustRegister(Requests, Latency, ClientRequests, CacheRequests, Broadcasts,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 }

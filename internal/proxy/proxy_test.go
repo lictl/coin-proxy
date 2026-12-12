@@ -31,10 +31,14 @@ type fakeNode struct {
 	rateLimited bool            // answer 429
 	noBatch     bool            // reject batches
 	unsupported map[string]bool // -32601
+	delay       time.Duration
+	answers     map[string]func(jsonrpc.Request) []byte
+	methodCalls map[string]int
 }
 
 func newFakeNode(t *testing.T, chainID uint64) *fakeNode {
-	f := &fakeNode{t: t, chainID: chainID, unsupported: map[string]bool{}}
+	f := &fakeNode{t: t, chainID: chainID, unsupported: map[string]bool{},
+		answers: map[string]func(jsonrpc.Request) []byte{}, methodCalls: map[string]int{}}
 	f.height.Store(100)
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
@@ -89,11 +93,30 @@ func (f *fakeNode) serve(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(f.answer(items[0].Req))
 }
 
+func (f *fakeNode) setAnswer(method string, fn func(jsonrpc.Request) []byte) {
+	f.set(func(f *fakeNode) { f.answers[method] = fn })
+}
+
+func (f *fakeNode) count(method string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.methodCalls[method]
+}
+
 func (f *fakeNode) answer(req jsonrpc.Request) []byte {
 	f.calls.Add(1)
 	f.mu.Lock()
 	unsup := f.unsupported[req.Method]
+	custom := f.answers[req.Method]
+	delay := f.delay
+	f.methodCalls[req.Method]++
 	f.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	if custom != nil {
+		return custom(req)
+	}
 	if unsup {
 		return jsonrpc.ErrorResponse(req.ID, -32601, "the method "+req.Method+" does not exist/is not available")
 	}

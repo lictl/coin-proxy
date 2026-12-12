@@ -157,3 +157,46 @@ func IDKey(id json.RawMessage) string {
 	b, _ := json.Marshal(v)
 	return string(b)
 }
+
+// WithID returns resp with its "id" replaced by id (unchanged if equal).
+func WithID(resp []byte, id json.RawMessage) []byte {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(resp, &m) != nil {
+		return resp
+	}
+	if len(id) == 0 {
+		id = json.RawMessage("null")
+	}
+	if bytes.Equal(bytes.TrimSpace(m["id"]), bytes.TrimSpace(id)) {
+		return resp
+	}
+	m["id"] = id
+	out, err := json.Marshal(m)
+	if err != nil {
+		return resp
+	}
+	return out
+}
+
+// ResultResponse builds a success response in the request's dialect:
+// JSON-RPC 2.0, or Bitcoin Core's 1.0 shape with "error": null.
+func ResultResponse(req Request, result json.RawMessage) []byte {
+	id := req.ID
+	if len(id) == 0 {
+		id = json.RawMessage("null")
+	}
+	if req.JSONRPC == "2.0" {
+		out, _ := json.Marshal(struct {
+			JSONRPC string          `json:"jsonrpc"`
+			ID      json.RawMessage `json:"id"`
+			Result  json.RawMessage `json:"result"`
+		}{"2.0", id, result})
+		return out
+	}
+	out, _ := json.Marshal(struct {
+		Result json.RawMessage `json:"result"`
+		Error  *Error          `json:"error"`
+		ID     json.RawMessage `json:"id"`
+	}{result, nil, id})
+	return out
+}

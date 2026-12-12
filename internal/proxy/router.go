@@ -10,11 +10,15 @@ import (
 	"math"
 	"math/rand/v2"
 	"net/http"
+	"path"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
+	"github.com/lictl/coin-proxy/internal/cache"
 	"github.com/lictl/coin-proxy/internal/chain"
 	"github.com/lictl/coin-proxy/internal/config"
 	"github.com/lictl/coin-proxy/internal/jsonrpc"
@@ -36,6 +40,9 @@ type Router struct {
 	ups      atomic.Pointer[[]*upstream.Upstream]
 	cancel   context.CancelFunc
 	done     chan struct{}
+
+	cache *cache.LRU // nil when caching is disabled
+	sf    singleflight.Group
 }
 
 func newRouter(c config.Chain, d config.Defaults, ups []*upstream.Upstream) (*Router, error) {
@@ -44,6 +51,9 @@ func newRouter(c config.Chain, d config.Defaults, ups []*upstream.Upstream) (*Ro
 		return nil, err
 	}
 	r := &Router{Name: c.Name, Cfg: c, Spec: spec, defaults: d}
+	if c.Cache.Enabled {
+		r.cache = cache.New(c.Cache.MaxBytes, c.Cache.MaxEntryBytes)
+	}
 	r.ups.Store(&ups)
 	return r, nil
 }
@@ -61,18 +71,25 @@ func (r *Router) maxLag() uint64 {
 	return r.Spec.DefaultMaxLag
 }
 
+// head returns the best recently observed head height (0 if unknown).
+func (r *Router) head(now time.Time) uint64 {
+	fresh := 3 * r.defaults.HealthInterval
+	var head uint64
+	for _, u := range r.Upstreams() {
+		if h, at := u.Height(); now.Sub(at) < fresh && h > head {
+			head = h
+		}
+	}
+	return head
+}
+
 // candidates returns usable upstreams for method, preferring those near
 // the chain head. If every usable upstream is lagging, laggers are used
 // rather than failing.
 func (r *Router) candidates(method, proto string, tried map[*upstream.Upstream]bool, now time.Time) []*upstream.Upstream {
 	ups := r.Upstreams()
 	fresh := 3 * r.defaults.HealthInterval
-	var head uint64
-	for _, u := range ups {
-		if h, at := u.Height(); now.Sub(at) < fresh && h > head {
-			head = h
-		}
-	}
+	head := r.head(now)
 	var ok, lagging []*upstream.Upstream
 	for _, u := range ups {
 		if tried[u] || !u.Usable(method, proto, now) {
@@ -169,14 +186,43 @@ func observe(chainName string, u *upstream.Upstream, o upstream.Outcome, d time.
 	}
 }
 
-// callOne routes a single JSON-RPC item with retries across upstreams.
-func (r *Router) callOne(ctx context.Context, it jsonrpc.Item, tried map[*upstream.Upstream]bool) []byte {
+// CallInfo describes how a single (non-batch) call was served.
+type CallInfo struct {
+	Cache string // "hit", "miss", or "" when the call is not cacheable
+}
+
+// callOne serves one JSON-RPC item: broadcast interception, then cache,
+// then upstreams. Identical concurrent cacheable calls share one
+// upstream round trip.
+func (r *Router) callOne(ctx context.Context, it jsonrpc.Item) ([]byte, CallInfo) {
 	if it.Req.Method == "" {
-		return jsonrpc.ErrorResponse(it.Req.ID, jsonrpc.CodeInvalidRequest, "invalid request")
+		return jsonrpc.ErrorResponse(it.Req.ID, jsonrpc.CodeInvalidRequest, "invalid request"), CallInfo{}
 	}
-	if tried == nil {
-		tried = map[*upstream.Upstream]bool{}
+	if r.interceptsBroadcast(it.Req.Method) {
+		return r.broadcastRPC(ctx, it), CallInfo{}
 	}
+	key, cacheable := r.rpcCacheKey(it.Req)
+	if !cacheable {
+		return r.callUpstreams(ctx, it), CallInfo{}
+	}
+	if b, ok := r.cacheGetRPC(key, it.Req); ok {
+		return b, CallInfo{Cache: "hit"}
+	}
+	v, _, _ := r.sf.Do(key, func() (any, error) {
+		b := r.callUpstreams(ctx, it)
+		r.cachePutRPC(key, it.Req, b)
+		return b, nil
+	})
+	b, _ := v.([]byte)
+	if b == nil { // the sharing caller's client went away
+		b = r.callUpstreams(ctx, it)
+	}
+	return jsonrpc.WithID(b, it.Req.ID), CallInfo{Cache: "miss"}
+}
+
+// callUpstreams routes a single JSON-RPC item with retries across upstreams.
+func (r *Router) callUpstreams(ctx context.Context, it jsonrpc.Item) []byte {
+	tried := map[*upstream.Upstream]bool{}
 	var last []byte
 	var lastErr error
 	for range r.Cfg.MaxAttempts {
@@ -192,6 +238,7 @@ func (r *Router) callOne(ctx context.Context, it jsonrpc.Item, tried map[*upstre
 		start := time.Now()
 		status, body, hdr, err := u.PostJSON(ctx, it.Raw)
 		o, resp := upstream.ClassifyJSONRPC(r.Spec, status, body, hdr, err, ctx.Err() != nil)
+		o = u.Adjust(o, body)
 		d := time.Since(start)
 		u.Report(it.Req.Method, o, d)
 		observe(r.Name, u, o, d)
@@ -204,8 +251,8 @@ func (r *Router) callOne(ctx context.Context, it jsonrpc.Item, tried map[*upstre
 			return body
 		case upstream.Aborted:
 			return nil
-		case upstream.Unsupported, upstream.CannotServe, upstream.RateLimited:
-			// A valid JSON-RPC error: return it if no upstream does better.
+		case upstream.Unsupported, upstream.CannotServe, upstream.RateLimited, upstream.QuotaExceeded:
+			// A valid JSON-RPC answer: return it if no upstream does better.
 			if resp != nil {
 				last = body
 			}
@@ -232,39 +279,55 @@ func (r *Router) callOne(ctx context.Context, it jsonrpc.Item, tried map[*upstre
 
 // HandleJSONRPC serves a single call or a batch. A nil result means no
 // response body is due (notifications only, or client gone).
-func (r *Router) HandleJSONRPC(ctx context.Context, body []byte) []byte {
+func (r *Router) HandleJSONRPC(ctx context.Context, body []byte) ([]byte, CallInfo) {
 	items, batch, err := jsonrpc.ParseBody(body)
 	if err != nil {
 		if errors.Is(err, jsonrpc.ErrEmptyBatch) {
-			return jsonrpc.ErrorResponse(nil, jsonrpc.CodeInvalidRequest, "empty batch")
+			return jsonrpc.ErrorResponse(nil, jsonrpc.CodeInvalidRequest, "empty batch"), CallInfo{}
 		}
-		return jsonrpc.ErrorResponse(nil, jsonrpc.CodeParseError, "parse error")
+		return jsonrpc.ErrorResponse(nil, jsonrpc.CodeParseError, "parse error"), CallInfo{}
 	}
 	if !batch {
-		out := r.callOne(ctx, items[0], nil)
+		out, info := r.callOne(ctx, items[0])
 		if items[0].Req.IsNotification() {
-			return nil
+			return nil, info
 		}
-		return out
+		return out, info
 	}
-	return r.handleBatch(ctx, items)
+	return r.handleBatch(ctx, items), CallInfo{}
 }
 
 func (r *Router) handleBatch(ctx context.Context, items []jsonrpc.Item) []byte {
 	results := make([][]byte, len(items))
-	pending := make([]int, 0, len(items))
-	for i := range items {
-		pending = append(pending, i)
-	}
 
-	// Try to forward the whole batch to one batch-capable upstream.
-	if done := r.tryBatchPassthrough(ctx, items, results); done != nil {
-		pending = pending[:0]
-		for i := range items {
-			if !done[i] {
-				pending = append(pending, i)
+	// Cache hits first; the rest may go upstream as one batch.
+	var rest []int
+	for i, it := range items {
+		if key, ok := r.rpcCacheKey(it.Req); ok {
+			if b, hit := r.cacheGetRPC(key, it.Req); hit {
+				results[i] = b
+				continue
 			}
 		}
+		rest = append(rest, i)
+	}
+	sub := make([]jsonrpc.Item, len(rest))
+	for j, i := range rest {
+		sub[j] = items[i]
+	}
+	subResults := make([][]byte, len(sub))
+	done := r.tryBatchPassthrough(ctx, sub, subResults)
+
+	var pending []int
+	for j, i := range rest {
+		if done != nil && done[j] {
+			results[i] = subResults[j]
+			if key, ok := r.rpcCacheKey(items[i].Req); ok {
+				r.cachePutRPC(key, items[i].Req, subResults[j])
+			}
+			continue
+		}
+		pending = append(pending, i)
 	}
 
 	// Remaining items: individually, in parallel.
@@ -276,7 +339,7 @@ func (r *Router) handleBatch(ctx context.Context, items []jsonrpc.Item) []byte {
 		go func(i int) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			results[i] = r.callOne(ctx, items[i], nil)
+			results[i], _ = r.callOne(ctx, items[i])
 		}(i)
 	}
 	wg.Wait()
@@ -304,9 +367,12 @@ func (r *Router) handleBatch(ctx context.Context, items []jsonrpc.Item) []byte {
 // tryBatchPassthrough returns which items got a final answer, or nil if no
 // passthrough happened.
 func (r *Router) tryBatchPassthrough(ctx context.Context, items []jsonrpc.Item, results [][]byte) []bool {
+	if len(items) == 0 {
+		return nil
+	}
 	idx := map[string]int{}
 	for i, it := range items {
-		if it.Req.Method == "" || it.Req.IsNotification() {
+		if it.Req.Method == "" || it.Req.IsNotification() || r.interceptsBroadcast(it.Req.Method) {
 			return nil
 		}
 		k := jsonrpc.IDKey(it.Req.ID)
@@ -345,14 +411,21 @@ func (r *Router) tryBatchPassthrough(ctx context.Context, items []jsonrpc.Item, 
 	}
 	arr, isArr := jsonrpc.ParseBatchResponse(resp)
 	if !final && !isArr {
-		if _, ok := jsonrpc.ParseResponse(resp); ok && status < 500 {
-			// A single error object for the whole batch: no batch support.
-			u.SetBatchSupport(false)
+		if single, ok := jsonrpc.ParseResponse(resp); ok && status < 500 {
+			// One error object for the whole batch: no batch support, or a
+			// quota/rate error that applies to all items.
+			if k := upstream.ClassifyRPCError(r.Spec, single.Error); k == upstream.QuotaExceeded || k == upstream.RateLimited {
+				o = upstream.Outcome{Kind: k, Status: status, Msg: single.Error.Message}
+			} else {
+				u.SetBatchSupport(false)
+			}
 		} else {
 			o = upstream.Outcome{Kind: upstream.Failure, Status: status, Msg: fmt.Sprintf("batch: http %d", status)}
 		}
 	}
+	o = u.Adjust(o, resp)
 	u.Report("", o, d)
+	u.AddQuotaUsage(int64(len(items) - 1)) // providers bill batch items individually
 	observe(r.Name, u, o, d)
 	if o.Kind != upstream.OK || !isArr {
 		return nil
@@ -369,15 +442,15 @@ func (r *Router) tryBatchPassthrough(ctx context.Context, items []jsonrpc.Item, 
 			continue
 		}
 		method := items[i].Req.Method
-		switch upstream.ClassifyRPCError(r.Spec, pr.Error) {
+		switch k := upstream.ClassifyRPCError(r.Spec, pr.Error); k {
 		case upstream.OK:
 			results[i], done[i] = raw, true
 			metrics.ClientRequests.WithLabelValues(r.Name, "ok").Inc()
 			if pr.Error == nil {
 				u.ObserveHeight(method, pr.Result)
 			}
-		case upstream.Unsupported:
-			u.MarkUnsupported(method, pr.Error.Message)
+		case upstream.Unsupported, upstream.QuotaExceeded:
+			u.Note(method, upstream.Outcome{Kind: k, Msg: pr.Error.Message})
 		case upstream.RateLimited, upstream.CannotServe, upstream.Failure, upstream.Aborted:
 			// Left to the per-item path, which tries other upstreams.
 		}
@@ -385,8 +458,50 @@ func (r *Router) tryBatchPassthrough(ctx context.Context, items []jsonrpc.Item, 
 	return done
 }
 
-// HandleREST forwards a REST call (e.g. Esplora) with retries.
+// restResponse is one REST answer.
+type restResponse struct {
+	status int
+	hdr    http.Header
+	body   []byte
+}
+
+// HandleREST forwards a REST call (e.g. Esplora), using the cache for
+// immutable resources and fanning out transaction broadcasts when enabled.
 func (r *Router) HandleREST(ctx context.Context, method, p, rawQuery string, body []byte, contentType string) (int, http.Header, []byte) {
+	clean := path.Clean("/" + p)
+	if method == http.MethodPost && clean == "/tx" && r.Cfg.Broadcast.InterceptRPC && r.Spec.Kind == chain.Bitcoin {
+		return r.broadcastREST(ctx, string(body))
+	}
+	if method != http.MethodGet || rawQuery != "" {
+		return r.restUpstreams(ctx, method, clean, rawQuery, body, contentType)
+	}
+	rule := r.restRule(clean)
+	if !rule.maybe {
+		return r.restUpstreams(ctx, method, clean, rawQuery, body, contentType)
+	}
+	key := "rest|" + clean
+	if e, ok := r.cacheGet(key); ok {
+		h := http.Header{"X-Cache": {"hit"}}
+		if e.ContentType != "" {
+			h.Set("Content-Type", e.ContentType)
+		}
+		return e.Status, h, e.Body
+	}
+	v, _, _ := r.sf.Do(key, func() (any, error) {
+		st, h, b := r.restUpstreams(ctx, method, clean, rawQuery, body, contentType)
+		r.cachePutREST(key, rule, st, h, b)
+		return restResponse{st, h, b}, nil
+	})
+	res, _ := v.(restResponse)
+	h := res.hdr.Clone()
+	if h == nil {
+		h = http.Header{}
+	}
+	h.Set("X-Cache", "miss")
+	return res.status, h, res.body
+}
+
+func (r *Router) restUpstreams(ctx context.Context, method, p, rawQuery string, body []byte, contentType string) (int, http.Header, []byte) {
 	tried := map[*upstream.Upstream]bool{}
 	var lastErr error
 	var lastStatus int
@@ -395,7 +510,6 @@ func (r *Router) HandleREST(ctx context.Context, method, p, rawQuery string, bod
 	for range r.Cfg.MaxAttempts {
 		u, err := r.pick(ctx, "", upstream.ProtoREST, 1, tried, nil)
 		if err != nil {
-			// Keep the more useful upstream error if one was already seen.
 			if lastErr == nil || errors.Is(err, errRateLimited) {
 				lastErr = err
 			}
@@ -405,6 +519,7 @@ func (r *Router) HandleREST(ctx context.Context, method, p, rawQuery string, bod
 		start := time.Now()
 		status, rb, hdr, err := u.DoREST(ctx, method, p, rawQuery, body, contentType)
 		o := upstream.ClassifyREST(status, rb, hdr, err, ctx.Err() != nil)
+		o = u.Adjust(o, rb)
 		d := time.Since(start)
 		u.Report("", o, d)
 		observe(r.Name, u, o, d)
@@ -414,7 +529,7 @@ func (r *Router) HandleREST(ctx context.Context, method, p, rawQuery string, bod
 			return status, hdr, rb
 		case upstream.Aborted:
 			return 499, nil, nil
-		case upstream.Unsupported, upstream.CannotServe, upstream.RateLimited, upstream.Failure:
+		case upstream.Unsupported, upstream.CannotServe, upstream.RateLimited, upstream.QuotaExceeded, upstream.Failure:
 		}
 		if status > 0 && rb != nil {
 			lastStatus, lastBody, lastHdr = status, rb, hdr
