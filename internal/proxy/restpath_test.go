@@ -63,7 +63,7 @@ chains:
 `, ups[0].srv.URL, ups[1].srv.URL, ups[2].srv.URL))
 	h := PublicHandler(m)
 	served := func(addr string) []int {
-		var out []int
+		out := make([]int, 0, len(ups))
 		for _, e := range ups {
 			e.mu.Lock()
 			n := 0
