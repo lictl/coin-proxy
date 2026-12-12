@@ -38,11 +38,24 @@ var (
 		Help: "Transaction broadcasts by result (ok, rejected, failed, no_upstream).",
 	}, []string{"chain", "result"})
 
+	// RESTUpstream counts REST round trips per route template, for
+	// per-endpoint cost attribution (utxo vs history vs tx).
+	RESTUpstream = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "coinproxy_rest_upstream_requests_total",
+		Help: "REST round trips by upstream, route template and outcome. Unseen routes are labelled \"other\".",
+	}, []string{"chain", "upstream", "path", "outcome"})
+
+	// RESTClient counts client REST requests per route template and cache state.
+	RESTClient = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "coinproxy_rest_client_requests_total",
+		Help: "Client REST requests by route template and cache state (hit, miss, none).",
+	}, []string{"chain", "path", "cache"})
+
 	// Registry holds all metrics plus collectors registered at startup.
 	Registry = prometheus.NewRegistry()
 )
 
 func init() {
-	Registry.MustRegister(Requests, Latency, ClientRequests, CacheRequests, Broadcasts,
+	Registry.MustRegister(Requests, Latency, ClientRequests, CacheRequests, Broadcasts, RESTUpstream, RESTClient,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 }

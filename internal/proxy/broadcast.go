@@ -65,7 +65,7 @@ func (r *Router) broadcastTargets(ctx context.Context) []*upstream.Upstream {
 		k = len(cands)
 	}
 	var out []*upstream.Upstream
-	for _, u := range order(cands) {
+	for _, u := range order(cands, "") {
 		if len(out) == k {
 			break
 		}
@@ -74,10 +74,10 @@ func (r *Router) broadcastTargets(ctx context.Context) []*upstream.Upstream {
 		}
 	}
 	if len(out) == 0 { // all throttled: queue briefly on the best one
-		if u, err := r.pick(ctx, r.Spec.SendMethod, upstream.ProtoJSONRPC, 1, nil, nil); err == nil {
+		if u, err := r.pick(ctx, r.Spec.SendMethod, upstream.ProtoJSONRPC, 1, nil, nil, ""); err == nil {
 			out = append(out, u)
 		} else if r.Spec.Kind == chain.Bitcoin {
-			if u, err := r.pick(ctx, "", upstream.ProtoREST, 1, nil, nil); err == nil {
+			if u, err := r.pick(ctx, "", upstream.ProtoREST, 1, nil, nil, ""); err == nil {
 				out = append(out, u)
 			}
 		}

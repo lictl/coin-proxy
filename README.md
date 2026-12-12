@@ -149,6 +149,28 @@ Chain options: `name` (URL path), `kind` (`evm`, `solana` or `bitcoin`),
 (defaults: evm 5, solana 50, bitcoin 1), `max_attempts`, `cache` and
 `broadcast` (below).
 
+### REST routing details
+
+- **Paging stays on one upstream.** Requests under
+  `/address/{a}/…` and `/scripthash/{h}/…` for the same address go to the
+  same upstream (weighted rendezvous hashing) while it is available, so
+  one crawl does not mix pages from nodes at different heights. Different
+  addresses still spread across upstreams. If that upstream drops out,
+  the address moves to the next one.
+- **Missing routes are learned.** Not every Esplora deployment has every
+  route. A 405 or 501 marks the route as missing on that upstream. A 404
+  from an upstream that has never served the route is ambiguous, so one
+  more upstream is asked: if it answers, the first upstream is marked as
+  lacking the route (for `unsupported_ttl`); if it also says 404, that is
+  the answer. Once an upstream has served a route, its 404s are final.
+  Missing routes show in `/admin/status` as `unsupported_methods` entries
+  like `rest /mempool/recent`.
+- **Per-route metrics.** `coinproxy_rest_upstream_requests_total` and
+  `coinproxy_rest_client_requests_total` carry a `path` label with the
+  route template (`/address/:addr/utxo`, `/tx/:hash`, …). Only routes that
+  have worked get their own label (at most 200 per chain); the rest are
+  `other`.
+
 ### Provider quirks: `retry_on_status`
 
 Some providers answer a valid request with a 4xx, for example HTTP 400 for

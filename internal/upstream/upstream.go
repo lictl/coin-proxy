@@ -106,6 +106,7 @@ type Upstream struct {
 	quotaLearned int64     // usage when the quota last ran out
 
 	lastRejection string
+	routesOK      map[string]bool // REST routes this upstream has served
 
 	inflight    atomic.Int64
 	total       atomic.Uint64
@@ -194,8 +195,11 @@ func (u *Upstream) Score() float64 {
 
 // Usable reports whether the upstream may receive method over proto now.
 // It has no side effects.
+//
+// For REST, method is a route key from RouteKey (or "" for any route);
+// allow/deny lists apply to JSON-RPC methods only.
 func (u *Upstream) Usable(method, proto string, now time.Time) bool {
-	if !u.Cfg.Methods.Allowed(method) {
+	if proto == ProtoJSONRPC && !u.Cfg.Methods.Allowed(method) {
 		return false
 	}
 	u.mu.Lock()
@@ -262,6 +266,29 @@ func (u *Upstream) Adjust(o Outcome, body []byte) Outcome {
 		return Outcome{Kind: CannotServe, Status: o.Status, Policy: true, Msg: fmt.Sprintf("policy answer: http %d", o.Status)}
 	}
 	return o
+}
+
+// RouteKey is the key under which a REST route's support is tracked.
+func RouteKey(template string) string { return "rest " + template }
+
+// RouteServed records that this upstream answered the route successfully,
+// so a later 404 on it means "no such resource", not "no such route".
+func (u *Upstream) RouteServed(template string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.routesOK == nil {
+		u.routesOK = map[string]bool{}
+	}
+	if !u.routesOK[template] && len(u.routesOK) < 1000 {
+		u.routesOK[template] = true
+	}
+}
+
+// KnowsRoute reports whether RouteServed was recorded for the route.
+func (u *Upstream) KnowsRoute(template string) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.routesOK[template]
 }
 
 // SupportsBatch reports whether batches can be sent as a single request.
@@ -345,12 +372,13 @@ func (u *Upstream) Report(method string, o Outcome, latency time.Duration) {
 }
 
 func (u *Upstream) record(method string, o Outcome, latency time.Duration, now time.Time) {
-	if o.Kind != Aborted {
+	counted := o.Kind != Aborted && !o.Learned
+	if counted {
 		u.total.Add(1)
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if o.Kind != Aborted {
+	if counted {
 		u.rollQuotaLocked(now)
 		u.quotaUsed++
 	}
@@ -492,12 +520,13 @@ func (u *Upstream) limitString() string {
 // Note records an outcome learned outside an attempt (e.g. one item of a
 // batch answer).
 func (u *Upstream) Note(method string, o Outcome) {
+	o.Learned = true
 	u.record(method, o, 0, time.Now())
 }
 
 // MarkUnsupported records that method is not offered by this upstream.
 func (u *Upstream) MarkUnsupported(method, reason string) {
-	u.record(method, Outcome{Kind: Unsupported, Msg: reason}, 0, time.Now())
+	u.record(method, Outcome{Kind: Unsupported, Msg: reason, Learned: true}, 0, time.Now())
 }
 
 // SetAdminDisabled toggles the operator switch.
@@ -515,6 +544,7 @@ func (u *Upstream) Reset() {
 	u.cooldownUntil, u.rlBackoff = time.Time{}, 0
 	u.quotaUntil = time.Time{}
 	u.unsupported = map[string]time.Time{}
+	u.routesOK = nil
 	u.errRate = 0
 	now := time.Now()
 	if u.Cfg.RateLimit.RPS > 0 {

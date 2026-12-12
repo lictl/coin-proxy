@@ -39,9 +39,6 @@ chains:
       - name: publicnode
         url: https://ethereum-rpc.publicnode.com
         priority: 1
-      - name: llamarpc
-        url: https://eth.llamarpc.com
-        priority: 1
       - name: drpc
         url: https://eth.drpc.org
         priority: 1
@@ -61,11 +58,13 @@ chains:
     genesis_hash: 5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d   # mainnet-beta
     max_block_lag: 50        # slots
     upstreams:
-      - name: solana-labs
-        url: https://api.mainnet-beta.solana.com
-        rate_limit: {rps: 4, burst: 10}
-        methods:
-          deny: ["getProgramAccounts"]   # too heavy for the public endpoint
+      # The official public endpoint refuses many server clients
+      # ("Your IP or provider is blocked"); add a private node instead.
+      # - name: solana-labs
+      #   url: https://api.mainnet-beta.solana.com
+      #   rate_limit: {rps: 4, burst: 10}
+      #   methods:
+      #     deny: ["getProgramAccounts"]   # too heavy for public endpoints
       - name: publicnode
         url: https://solana-rpc.publicnode.com
 

@@ -47,6 +47,9 @@ type Outcome struct {
 	Msg        string
 	// Policy marks a CannotServe produced by retry_on_status.
 	Policy bool
+	// Learned marks an outcome noted outside a round trip (one item of a
+	// batch answer, a route found missing): not counted as a request.
+	Learned bool
 }
 
 var (

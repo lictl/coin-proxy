@@ -43,6 +43,8 @@ type Router struct {
 
 	cache *cache.LRU // nil when caching is disabled
 	sf    singleflight.Group
+
+	routeLabels labelSet // bounded REST path labels for metrics
 }
 
 func newRouter(c config.Chain, d config.Defaults, ups []*upstream.Upstream) (*Router, error) {
@@ -111,13 +113,21 @@ func (r *Router) candidates(method, proto string, tried map[*upstream.Upstream]b
 // order sorts candidates by priority tier, and within a tier by a weighted
 // random draw on score (Efraimidis–Spirakis), so faster and healthier
 // upstreams get proportionally more traffic.
-func order(cands []*upstream.Upstream) []*upstream.Upstream {
+//
+// With an affinity key, the order inside a tier is instead a stable
+// weighted rendezvous hash of key and upstream, so related requests (the
+// pages of one address's history) keep going to the same upstream.
+func order(cands []*upstream.Upstream, affinity string) []*upstream.Upstream {
 	type keyed struct {
 		u   *upstream.Upstream
 		key float64
 	}
 	ks := make([]keyed, len(cands))
 	for i, u := range cands {
+		if affinity != "" {
+			ks[i] = keyed{u, rendezvous(affinity, u.Name, u.Cfg.Weight)}
+			continue
+		}
 		s := max(u.Score(), 1e-9)
 		ks[i] = keyed{u, math.Pow(rand.Float64(), 1/s)} //nolint:gosec // load-balancing draw, not security sensitive
 	}
@@ -141,7 +151,7 @@ func order(cands []*upstream.Upstream) []*upstream.Upstream {
 }
 
 // pick chooses an upstream and starts an attempt on it.
-func (r *Router) pick(ctx context.Context, method, proto string, cost int, tried map[*upstream.Upstream]bool, filter func(*upstream.Upstream) bool) (*upstream.Upstream, error) {
+func (r *Router) pick(ctx context.Context, method, proto string, cost int, tried map[*upstream.Upstream]bool, filter func(*upstream.Upstream) bool, affinity string) (*upstream.Upstream, error) {
 	now := time.Now()
 	cands := r.candidates(method, proto, tried, now)
 	if filter != nil {
@@ -152,7 +162,7 @@ func (r *Router) pick(ctx context.Context, method, proto string, cost int, tried
 	}
 	var best *upstream.Upstream
 	bestWait := time.Duration(math.MaxInt64)
-	for _, u := range order(cands) {
+	for _, u := range order(cands, affinity) {
 		ok, wait := u.TakeToken(now, cost)
 		if ok {
 			if u.Begin(now) {
@@ -226,7 +236,7 @@ func (r *Router) callUpstreams(ctx context.Context, it jsonrpc.Item) []byte {
 	var last []byte
 	var lastErr error
 	for range r.Cfg.MaxAttempts {
-		u, err := r.pick(ctx, it.Req.Method, upstream.ProtoJSONRPC, 1, tried, nil)
+		u, err := r.pick(ctx, it.Req.Method, upstream.ProtoJSONRPC, 1, tried, nil, "")
 		if err != nil {
 			// Keep the more useful upstream error if one was already seen.
 			if lastErr == nil || errors.Is(err, errRateLimited) {
@@ -393,7 +403,7 @@ func (r *Router) tryBatchPassthrough(ctx context.Context, items []jsonrpc.Item, 
 		}
 		return true
 	}
-	u, err := r.pick(ctx, items[0].Req.Method, upstream.ProtoJSONRPC, len(items), nil, filter)
+	u, err := r.pick(ctx, items[0].Req.Method, upstream.ProtoJSONRPC, len(items), nil, filter, "")
 	if err != nil {
 		return nil
 	}
@@ -468,6 +478,17 @@ type restResponse struct {
 // HandleREST forwards a REST call (e.g. Esplora), using the cache for
 // immutable resources and fanning out transaction broadcasts when enabled.
 func (r *Router) HandleREST(ctx context.Context, method, p, rawQuery string, body []byte, contentType string) (int, http.Header, []byte) {
+	status, hdr, rb := r.handleREST(ctx, method, p, rawQuery, body, contentType)
+	cacheState := hdr.Get("X-Cache")
+	if cacheState == "" {
+		cacheState = "none"
+	}
+	tmpl := restTemplate(path.Clean("/" + p))
+	metrics.RESTClient.WithLabelValues(r.Name, r.routeLabels.label(tmpl, status > 0 && status < 400), cacheState).Inc()
+	return status, hdr, rb
+}
+
+func (r *Router) handleREST(ctx context.Context, method, p, rawQuery string, body []byte, contentType string) (int, http.Header, []byte) {
 	clean := path.Clean("/" + p)
 	if method == http.MethodPost && clean == "/tx" && r.Cfg.Broadcast.InterceptRPC && r.Spec.Kind == chain.Bitcoin {
 		return r.broadcastREST(ctx, string(body))
@@ -501,14 +522,27 @@ func (r *Router) HandleREST(ctx context.Context, method, p, rawQuery string, bod
 	return res.status, h, res.body
 }
 
+// restUpstreams forwards a REST call with retries. History and UTXO
+// requests for one address prefer the same upstream (rendezvous hashing),
+// so paging does not mix answers from nodes at different heights.
+//
+// Route learning: 405/501 mean "no such route here". A 404 from an
+// upstream that has never served this route is ambiguous (missing route
+// or missing resource), so one more upstream is asked. If it answers,
+// the first upstream is marked as lacking the route; if it also says 404,
+// the 404 is the answer.
 func (r *Router) restUpstreams(ctx context.Context, method, p, rawQuery string, body []byte, contentType string) (int, http.Header, []byte) {
+	tmpl := restTemplate(p)
+	route := upstream.RouteKey(tmpl)
+	affinity := pagingKey(p)
 	tried := map[*upstream.Upstream]bool{}
 	var lastErr error
 	var lastStatus int
 	var lastBody []byte
 	var lastHdr http.Header
+	var routeMissing []*upstream.Upstream // answered 404 on a route they never served
 	for range r.Cfg.MaxAttempts {
-		u, err := r.pick(ctx, "", upstream.ProtoREST, 1, tried, nil)
+		u, err := r.pick(ctx, route, upstream.ProtoREST, 1, tried, nil, affinity)
 		if err != nil {
 			if lastErr == nil || errors.Is(err, errRateLimited) {
 				lastErr = err
@@ -520,13 +554,32 @@ func (r *Router) restUpstreams(ctx context.Context, method, p, rawQuery string, 
 		status, rb, hdr, err := u.DoREST(ctx, method, p, rawQuery, body, contentType)
 		o := upstream.ClassifyREST(status, rb, hdr, err, ctx.Err() != nil)
 		o = u.Adjust(o, rb)
+		maybeMissing := false
+		if o.Kind == upstream.OK {
+			switch {
+			case status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented:
+				o = upstream.Outcome{Kind: upstream.Unsupported, Status: status, Msg: fmt.Sprintf("route %s %s: http %d", method, tmpl, status)}
+			case status == http.StatusNotFound && !u.KnowsRoute(tmpl):
+				maybeMissing = true
+			}
+		}
 		d := time.Since(start)
-		u.Report("", o, d)
+		u.Report(route, o, d)
 		observe(r.Name, u, o, d)
+		metrics.RESTUpstream.WithLabelValues(r.Name, u.Name, r.routeLabels.label(tmpl, o.Kind == upstream.OK && status < 400), o.Kind.String()).Inc()
 		switch o.Kind {
 		case upstream.OK:
-			metrics.ClientRequests.WithLabelValues(r.Name, "ok").Inc()
-			return status, hdr, rb
+			if status < 400 {
+				u.RouteServed(tmpl)
+				for _, m := range routeMissing {
+					m.MarkUnsupported(route, fmt.Sprintf("route %s: 404 while %s served it", tmpl, u.Name))
+				}
+			}
+			if !maybeMissing {
+				metrics.ClientRequests.WithLabelValues(r.Name, "ok").Inc()
+				return status, hdr, rb
+			}
+			routeMissing = append(routeMissing, u)
 		case upstream.Aborted:
 			return 499, nil, nil
 		case upstream.Unsupported, upstream.CannotServe, upstream.RateLimited, upstream.QuotaExceeded, upstream.Failure:
@@ -537,7 +590,11 @@ func (r *Router) restUpstreams(ctx context.Context, method, p, rawQuery string, 
 		lastErr = fmt.Errorf("%s: %s", u.Name, o.Msg)
 	}
 	if lastBody != nil {
-		metrics.ClientRequests.WithLabelValues(r.Name, "error").Inc()
+		if lastStatus == http.StatusNotFound {
+			metrics.ClientRequests.WithLabelValues(r.Name, "ok").Inc() // a genuine "not found"
+		} else {
+			metrics.ClientRequests.WithLabelValues(r.Name, "error").Inc()
+		}
 		return lastStatus, lastHdr, lastBody
 	}
 	metrics.ClientRequests.WithLabelValues(r.Name, "no_upstream").Inc()

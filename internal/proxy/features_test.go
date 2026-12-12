@@ -449,3 +449,17 @@ chains:
 		t.Fatalf("rejection reason lost: %d %s", rec.Code, rec.Body)
 	}
 }
+
+func doMethod(t *testing.T, h http.Handler, method, path string) int {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), method, path, nil))
+	return rec.Code
+}
+
+func adminGet(t *testing.T, m *Manager, path string) (int, string) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	AdminHandler(m).ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), "GET", path, nil))
+	return rec.Code, rec.Body.String()
+}
