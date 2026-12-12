@@ -20,6 +20,7 @@ import (
 // Manager owns the routers and applies configuration changes (file reloads
 // and admin API edits) without dropping upstream state.
 type Manager struct {
+	ctx    context.Context // parent of all background probing
 	path   string
 	client *http.Client
 
@@ -29,9 +30,10 @@ type Manager struct {
 	modTime time.Time
 }
 
-// NewManager loads the config file and starts health probing.
-func NewManager(path string) (*Manager, error) {
-	m := &Manager{path: path, routers: map[string]*Router{}, client: newHTTPClient()}
+// NewManager loads the config file and starts health probing. Background
+// probes stop when ctx ends or Close is called.
+func NewManager(ctx context.Context, path string) (*Manager, error) {
+	m := &Manager{ctx: ctx, path: path, routers: map[string]*Router{}, client: newHTTPClient()}
 	if err := m.Reload(); err != nil {
 		return nil, err
 	}
@@ -135,7 +137,7 @@ func (m *Manager) applyLocked(cfg *config.Config) error {
 		}
 	}
 	for _, r := range started {
-		r.start()
+		r.start(m.ctx)
 	}
 	m.routers, m.cfg = next, cfg
 	slog.Info("configuration applied", "chains", len(next))
@@ -247,7 +249,7 @@ func (m *Manager) AddUpstream(chainName string, uc config.Upstream) error {
 	if r := m.routers[chainName]; r != nil {
 		for _, u := range r.Upstreams() {
 			if u.Name == uc.Name {
-				go u.Probe(context.Background(), r.Cfg)
+				go u.Probe(m.ctx, r.Cfg)
 			}
 		}
 	}

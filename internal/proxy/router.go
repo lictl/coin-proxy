@@ -102,7 +102,7 @@ func order(cands []*upstream.Upstream) []*upstream.Upstream {
 	ks := make([]keyed, len(cands))
 	for i, u := range cands {
 		s := max(u.Score(), 1e-9)
-		ks[i] = keyed{u, math.Pow(rand.Float64(), 1/s)}
+		ks[i] = keyed{u, math.Pow(rand.Float64(), 1/s)} //nolint:gosec // load-balancing draw, not security sensitive
 	}
 	slices.SortFunc(ks, func(a, b keyed) int {
 		if a.u.Cfg.Priority != b.u.Cfg.Priority {
@@ -182,7 +182,10 @@ func (r *Router) callOne(ctx context.Context, it jsonrpc.Item, tried map[*upstre
 	for range r.Cfg.MaxAttempts {
 		u, err := r.pick(ctx, it.Req.Method, upstream.ProtoJSONRPC, 1, tried, nil)
 		if err != nil {
-			lastErr = err
+			// Keep the more useful upstream error if one was already seen.
+			if lastErr == nil || errors.Is(err, errRateLimited) {
+				lastErr = err
+			}
 			break
 		}
 		tried[u] = true
@@ -202,9 +205,11 @@ func (r *Router) callOne(ctx context.Context, it jsonrpc.Item, tried map[*upstre
 		case upstream.Aborted:
 			return nil
 		case upstream.Unsupported, upstream.CannotServe, upstream.RateLimited:
+			// A valid JSON-RPC error: return it if no upstream does better.
 			if resp != nil {
 				last = body
 			}
+		case upstream.Failure:
 		}
 		lastErr = fmt.Errorf("%s: %s", u.Name, o.Msg)
 		if ctx.Err() != nil {
@@ -373,8 +378,8 @@ func (r *Router) tryBatchPassthrough(ctx context.Context, items []jsonrpc.Item, 
 			}
 		case upstream.Unsupported:
 			u.MarkUnsupported(method, pr.Error.Message)
-		case upstream.RateLimited:
-			// Leave it to the per-item path, which will avoid this upstream.
+		case upstream.RateLimited, upstream.CannotServe, upstream.Failure, upstream.Aborted:
+			// Left to the per-item path, which tries other upstreams.
 		}
 	}
 	return done
@@ -390,7 +395,10 @@ func (r *Router) HandleREST(ctx context.Context, method, p, rawQuery string, bod
 	for range r.Cfg.MaxAttempts {
 		u, err := r.pick(ctx, "", upstream.ProtoREST, 1, tried, nil)
 		if err != nil {
-			lastErr = err
+			// Keep the more useful upstream error if one was already seen.
+			if lastErr == nil || errors.Is(err, errRateLimited) {
+				lastErr = err
+			}
 			break
 		}
 		tried[u] = true
@@ -406,6 +414,7 @@ func (r *Router) HandleREST(ctx context.Context, method, p, rawQuery string, bod
 			return status, hdr, rb
 		case upstream.Aborted:
 			return 499, nil, nil
+		case upstream.Unsupported, upstream.CannotServe, upstream.RateLimited, upstream.Failure:
 		}
 		if status > 0 && rb != nil {
 			lastStatus, lastBody, lastHdr = status, rb, hdr
@@ -457,8 +466,8 @@ func (r *Router) ProbeAll(ctx context.Context) {
 	wg.Wait()
 }
 
-func (r *Router) start() {
-	ctx, cancel := context.WithCancel(context.Background())
+func (r *Router) start(parent context.Context) {
+	ctx, cancel := context.WithCancel(parent)
 	r.cancel, r.done = cancel, make(chan struct{})
 	go r.runProbes(ctx)
 }

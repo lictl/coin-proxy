@@ -29,7 +29,7 @@ import (
 //	GET  /healthz                liveness + per-chain healthy upstream count
 func PublicHandler(m *Manager) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		now := time.Now()
 		out := map[string]int{}
 		for _, rt := range m.Routers() {
@@ -101,7 +101,7 @@ func serveJSONRPC(m *Manager, w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	ctx, cancel := contextWithTimeout(r, m.Config().Server.RequestTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), m.Config().Server.RequestTimeout)
 	defer cancel()
 	out := rt.HandleJSONRPC(ctx, body)
 	if out == nil {
@@ -122,7 +122,7 @@ func serveREST(m *Manager, w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
 		return
 	}
-	ctx, cancel := contextWithTimeout(r, m.Config().Server.RequestTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), m.Config().Server.RequestTimeout)
 	defer cancel()
 	status, hdr, rb := rt.HandleREST(ctx, r.Method, r.PathValue("path"), r.URL.RawQuery, body, r.Header.Get("Content-Type"))
 	if status == 499 {
@@ -133,8 +133,15 @@ func serveREST(m *Manager, w http.ResponseWriter, r *http.Request) {
 			w.Header().Set(k, v)
 		}
 	}
+	// Upstream bytes are relayed verbatim: forbid browsers from sniffing
+	// or rendering them as active content on the proxy's origin.
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	if w.Header().Get("Content-Type") == "" {
+		w.Header().Set("Content-Type", "application/octet-stream")
+	}
 	w.WriteHeader(status)
-	_, _ = w.Write(rb)
+	_, _ = w.Write(rb) //nolint:gosec // G705: relayed API data, served with nosniff + sandbox CSP
 }
 
 // AdminHandler serves operations endpoints:
@@ -150,10 +157,10 @@ func AdminHandler(m *Manager) http.Handler {
 	registerCollector(m)
 	mux := http.NewServeMux()
 	mux.Handle("GET /metrics", promhttp.HandlerFor(metrics.Registry, promhttp.HandlerOpts{}))
-	mux.HandleFunc("GET /admin/status", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /admin/status", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, status(m))
 	})
-	mux.HandleFunc("GET /admin/config", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /admin/config", func(w http.ResponseWriter, _ *http.Request) {
 		cfg := cloneConfig(m.Config())
 		for i := range cfg.Chains {
 			for j := range cfg.Chains[i].Upstreams {
@@ -166,7 +173,7 @@ func AdminHandler(m *Manager) http.Handler {
 		}
 		writeJSON(w, http.StatusOK, cfg)
 	})
-	mux.HandleFunc("POST /admin/reload", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /admin/reload", func(w http.ResponseWriter, _ *http.Request) {
 		if err := m.Reload(); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
@@ -238,8 +245,9 @@ type ChainStatus struct {
 
 func status(m *Manager) []ChainStatus {
 	now := time.Now()
-	var out []ChainStatus
-	for _, r := range m.Routers() {
+	routers := m.Routers()
+	out := make([]ChainStatus, 0, len(routers))
+	for _, r := range routers {
 		cs := ChainStatus{Name: r.Name, Kind: r.Cfg.Kind}
 		for _, u := range r.Upstreams() {
 			cs.Upstreams = append(cs.Upstreams, u.Snapshot(now))
@@ -304,8 +312,4 @@ func writeRaw(w http.ResponseWriter, status int, b []byte) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_, _ = w.Write(b)
-}
-
-func contextWithTimeout(r *http.Request, d time.Duration) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(r.Context(), d)
 }

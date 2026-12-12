@@ -49,7 +49,10 @@ func main() {
 }
 
 func run(cfgPath string) error {
-	m, err := proxy.NewManager(cfgPath)
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	m, err := proxy.NewManager(sigCtx, cfgPath)
 	if err != nil {
 		return err
 	}
@@ -57,12 +60,9 @@ func run(cfgPath string) error {
 
 	// Give the first probe round a moment so traffic starts on known-good
 	// upstreams; the background probers keep running afterwards.
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(sigCtx, 10*time.Second)
 	m.ProbeAll(ctx)
 	cancel()
-
-	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	go m.WatchFile(sigCtx, 5*time.Second)
 
 	hup := make(chan os.Signal, 1)

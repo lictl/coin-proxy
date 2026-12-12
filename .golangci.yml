@@ -1,0 +1,38 @@
+version: "2"
+run:
+  timeout: 5m
+  tests: true
+linters:
+  default: standard            # errcheck, govet, ineffassign, staticcheck, unused
+  enable:
+    - bodyclose                # unclosed HTTP response bodies
+    - contextcheck             # functions that drop the caller's context
+    - copyloopvar
+    - durationcheck            # duration * duration mistakes
+    - errorlint                # errors compared with == instead of errors.Is/As
+    - exhaustive               # missing cases in switches over enums
+    - forcetypeassert
+    - gocritic
+    - gosec                    # security issues
+    - misspell
+    - nilerr                   # returning nil after checking err != nil
+    - noctx                    # HTTP requests without a context
+    - prealloc
+    - revive
+    - unconvert
+    - unparam
+    - wastedassign
+  settings:
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment       # struct layout is chosen for readability
+    exhaustive:
+      default-signifies-exhaustive: true
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes: [github.com/lictl/coin-proxy]

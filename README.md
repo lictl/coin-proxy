@@ -153,6 +153,31 @@ Chain options: `name` (URL path), `kind` (`evm`, `solana` or `bitcoin`),
 When every upstream answered with an error (for example the method is
 unsupported everywhere), the last upstream's answer is returned unchanged.
 
+## Development
+
+```bash
+make test    # unit tests with the race detector
+make lint    # golangci-lint (pinned version, see .golangci.yml)
+make vuln    # govulncheck
+make e2e     # Docker end-to-end suite
+```
+
+The e2e suite (`e2e/`) starts a Docker Compose stack:
+
+- real `anvil` nodes (two on chain 31337, one on the wrong chain);
+- a regtest `bitcoind` with `txindex`, reached through a basic-auth URL;
+- synthetic Solana nodes, one of them on the wrong genesis;
+- a fault-injection upstream (`e2e/chaosnode`) that can be switched to fail,
+  hang, return 429, reject batches or hide methods at runtime;
+- the coin-proxy image built from this repository.
+
+The tests cover failover and self-healing, timeouts, 429 cooldowns,
+rate-limit spillover between tiers, learning unsupported methods, batch
+fallback, wrong-chain exclusion, stopping and restarting a node container,
+a Bitcoin wallet flow (mine, send, confirm), hot reload (including a
+broken file), the admin API, credential redaction and metrics. Set
+`E2E_KEEP=1` to leave the stack running for inspection.
+
 ## Similar projects
 
 These were reviewed before building coin-proxy. Pick one of them if it fits

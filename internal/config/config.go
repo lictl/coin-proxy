@@ -127,7 +127,7 @@ var (
 
 // Load reads, expands ${ENV} references, applies defaults and validates.
 func Load(path string) (*Config, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(path) //nolint:gosec // G304: path is the operator's -config flag
 	if err != nil {
 		return nil, err
 	}

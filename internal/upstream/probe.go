@@ -89,11 +89,11 @@ func (u *Upstream) detectJSONRPC(ctx context.Context) (bool, string) {
 }
 
 // probeJSONRPC checks height, identity, batch support and optional methods.
-func (u *Upstream) probeJSONRPC(ctx context.Context, c config.Chain) bool {
+func (u *Upstream) probeJSONRPC(ctx context.Context, c config.Chain) {
 	o, resp := u.call(ctx, u.spec.HeightMethod, u.spec.HeightParams, true)
 	u.markProbed()
 	if o.Kind != OK || resp == nil || resp.Error != nil {
-		return false
+		return
 	}
 	if h, err := u.spec.ParseHeight(resp.Result); err == nil {
 		u.setHeight(h)
@@ -117,7 +117,6 @@ func (u *Upstream) probeJSONRPC(ctx context.Context, c config.Chain) bool {
 	if needMethods {
 		u.probeMethods(ctx)
 	}
-	return true
 }
 
 func (u *Upstream) checkIdentity(ctx context.Context, c config.Chain) {
@@ -187,6 +186,11 @@ func (u *Upstream) probeMethods(ctx context.Context) {
 		case Unsupported:
 			u.mu.Lock()
 			u.unsupported[pm.Method] = now.Add(u.opts.UnsupportedTTL)
+			u.mu.Unlock()
+		case OK, CannotServe:
+			// The method exists (again): forget an earlier "unsupported".
+			u.mu.Lock()
+			delete(u.unsupported, pm.Method)
 			u.mu.Unlock()
 		case RateLimited, Failure, Aborted:
 			return // inconclusive; retry next cycle

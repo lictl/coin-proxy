@@ -1,0 +1,40 @@
+server:
+  listen: ":8545"
+admin:
+  listen: "0.0.0.0:9545"
+  token: e2e-admin
+defaults:
+  health_interval: 2s
+  failure_threshold: 2
+  max_queue_wait: 1s
+  upstream_timeout: 3s
+chains:
+  - name: eth
+    kind: evm
+    chain_id: 31337
+    upstreams:
+      - {name: chaos-a, url: "http://chaos-a:8545"}
+      - {name: anvil-b, url: "http://anvil-b:8545"}
+      - {name: wrong-chain, url: "http://anvil-other:8545"}
+
+  # Rate-limit spillover: tier 0 allows 2 rps, tier 1 takes the rest.
+  - name: eth-rl
+    kind: evm
+    chain_id: 31337
+    upstreams:
+      - {name: limited, url: "http://anvil-b:8545", priority: 0, rate_limit: {rps: 2, burst: 2}}
+      - {name: spill, url: "http://anvil-a:8545", priority: 1}
+
+  - name: sol
+    kind: solana
+    genesis_hash: E2EGenesis1111111111111111111111111111111111
+    upstreams:
+      - {name: sol-a, url: "http://sol-a:8545"}
+      - {name: sol-b, url: "http://sol-b:8545"}
+      - {name: sol-wrong, url: "http://sol-wrong:8545"}
+
+  - name: btc
+    kind: bitcoin
+    network: regtest
+    upstreams:
+      - {name: core, url: "http://e2e:e2e-secret@bitcoind:18443", timeout: 60s}

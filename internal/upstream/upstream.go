@@ -469,7 +469,7 @@ func (u *Upstream) do(ctx context.Context, method, url string, body []byte, cont
 	if err != nil {
 		return 0, nil, nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	b, err := io.ReadAll(io.LimitReader(resp.Body, u.opts.MaxResponseBytes+1))
 	if err != nil {
 		return resp.StatusCode, nil, resp.Header, err

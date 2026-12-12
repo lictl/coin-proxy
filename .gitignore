@@ -1,3 +1,4 @@
 /coin-proxy
 /config.yaml
 *.log
+/chaosnode

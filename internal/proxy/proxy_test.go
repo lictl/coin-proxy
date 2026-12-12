@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -53,24 +52,30 @@ func (f *fakeNode) serve(w http.ResponseWriter, r *http.Request) {
 	fail, rl, noBatch := f.fail, f.rateLimited, f.noBatch
 	f.mu.Unlock()
 	if fail {
-		http.Error(w, "boom", 502)
+		http.Error(w, "boom", http.StatusBadGateway)
 		return
 	}
 	if rl {
 		w.Header().Set("Retry-After", "1")
-		http.Error(w, "slow down", 429)
+		http.Error(w, "slow down", http.StatusTooManyRequests)
 		return
 	}
 	body, _ := io.ReadAll(r.Body)
 	items, batch, err := jsonrpc.ParseBody(body)
 	if err != nil {
-		w.Write(jsonrpc.ErrorResponse(nil, -32700, "parse"))
+		_, _ = w.Write(jsonrpc.ErrorResponse(nil, -32700, "parse"))
 		return
 	}
 	if batch {
-		f.batches.Add(1)
+		// Count client batches only, not the prober's batch-support checks.
+		for _, it := range items {
+			if it.Req.Method != "eth_blockNumber" {
+				f.batches.Add(1)
+				break
+			}
+		}
 		if noBatch {
-			w.Write(jsonrpc.ErrorResponse(nil, -32600, "batch requests are not supported"))
+			_, _ = w.Write(jsonrpc.ErrorResponse(nil, -32600, "batch requests are not supported"))
 			return
 		}
 		var out []json.RawMessage
@@ -78,10 +83,10 @@ func (f *fakeNode) serve(w http.ResponseWriter, r *http.Request) {
 			out = append(out, f.answer(it.Req))
 		}
 		b, _ := json.Marshal(out)
-		w.Write(b)
+		_, _ = w.Write(b)
 		return
 	}
-	w.Write(f.answer(items[0].Req))
+	_, _ = w.Write(f.answer(items[0].Req))
 }
 
 func (f *fakeNode) answer(req jsonrpc.Request) []byte {
@@ -132,19 +137,19 @@ chains:
 	for i, n := range nodes {
 		fmt.Fprintf(&b, "      - {name: n%d, url: %q, probe_methods: false}\n", i, n.srv.URL)
 	}
-	m, err := NewManager(writeConfig(t, b.String()))
+	m, err := NewManager(t.Context(), writeConfig(t, b.String()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(m.Close)
-	m.ProbeAll(context.Background())
+	m.ProbeAll(t.Context())
 	return m
 }
 
-func call(t *testing.T, h http.Handler, chain, body string) (int, string) {
+func call(t *testing.T, h http.Handler, body string) (int, string) {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/"+chain, strings.NewReader(body)))
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), "POST", "/eth", strings.NewReader(body)))
 	return rec.Code, rec.Body.String()
 }
 
@@ -155,7 +160,7 @@ func TestFailoverAndSelfHeal(t *testing.T) {
 	a.set(func(f *fakeNode) { f.fail = true })
 
 	for i := range 20 {
-		_, out := call(t, h, "eth", fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"net_version"}`, i))
+		_, out := call(t, h, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"net_version"}`, i))
 		if !strings.Contains(out, b.srv.URL) {
 			t.Fatalf("call %d: expected answer from b, got %s", i, out)
 		}
@@ -167,7 +172,7 @@ func TestFailoverAndSelfHeal(t *testing.T) {
 
 	// Recover: a probe closes the circuit without client traffic.
 	a.set(func(f *fakeNode) { f.fail = false })
-	m.ProbeAll(context.Background())
+	m.ProbeAll(t.Context())
 	if st := ua.State(time.Now()); st != "healthy" {
 		t.Fatalf("a state after recovery = %s, want healthy", st)
 	}
@@ -180,7 +185,7 @@ func TestRateLimitCooldownAndLearning(t *testing.T) {
 	a.set(func(f *fakeNode) { f.rateLimited = true })
 
 	for i := range 10 {
-		_, out := call(t, h, "eth", fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"net_version"}`, i))
+		_, out := call(t, h, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"net_version"}`, i))
 		if !strings.Contains(out, b.srv.URL) {
 			t.Fatalf("expected answer from b, got %s", out)
 		}
@@ -201,7 +206,7 @@ func TestUnsupportedMethodRetriedAndLearned(t *testing.T) {
 	a.set(func(f *fakeNode) { f.unsupported["debug_traceTransaction"] = true })
 
 	for i := range 10 {
-		_, out := call(t, h, "eth", fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"debug_traceTransaction","params":[]}`, i))
+		_, out := call(t, h, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"debug_traceTransaction","params":[]}`, i))
 		if !strings.Contains(out, b.srv.URL) {
 			t.Fatalf("expected answer from b, got %s", out)
 		}
@@ -212,7 +217,7 @@ func TestUnsupportedMethodRetriedAndLearned(t *testing.T) {
 	}
 	// After learning, a is not asked again.
 	before := a.calls.Load()
-	call(t, h, "eth", `{"jsonrpc":"2.0","id":1,"method":"debug_traceTransaction","params":[]}`)
+	call(t, h, `{"jsonrpc":"2.0","id":1,"method":"debug_traceTransaction","params":[]}`)
 	if a.calls.Load() != before {
 		t.Fatal("unsupported upstream was called again")
 	}
@@ -222,7 +227,7 @@ func TestAllUnsupportedReturnsUpstreamError(t *testing.T) {
 	a := newFakeNode(t, 1)
 	m := newTestManager(t, a)
 	a.set(func(f *fakeNode) { f.unsupported["foo_bar"] = true })
-	_, out := call(t, PublicHandler(m), "eth", `{"jsonrpc":"2.0","id":7,"method":"foo_bar"}`)
+	_, out := call(t, PublicHandler(m), `{"jsonrpc":"2.0","id":7,"method":"foo_bar"}`)
 	if !strings.Contains(out, "-32601") || !strings.Contains(out, `"id":7`) {
 		t.Fatalf("got %s", out)
 	}
@@ -231,7 +236,7 @@ func TestAllUnsupportedReturnsUpstreamError(t *testing.T) {
 func TestRevertIsNotAnUpstreamProblem(t *testing.T) {
 	a := newFakeNode(t, 1)
 	m := newTestManager(t, a)
-	_, out := call(t, PublicHandler(m), "eth", `{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[]}`)
+	_, out := call(t, PublicHandler(m), `{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[]}`)
 	if !strings.Contains(out, "execution reverted") {
 		t.Fatalf("got %s", out)
 	}
@@ -249,7 +254,7 @@ func TestBatchPassthroughAndSplit(t *testing.T) {
 	}
 	batch := `[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber"},{"jsonrpc":"2.0","id":"x","method":"net_version"},{"jsonrpc":"2.0","method":"notify"}]`
 	before := a.batches.Load()
-	_, out := call(t, h, "eth", batch)
+	_, out := call(t, h, batch)
 	var arr []map[string]any
 	if err := json.Unmarshal([]byte(out), &arr); err != nil || len(arr) != 2 {
 		t.Fatalf("bad batch response %s", out)
@@ -257,7 +262,7 @@ func TestBatchPassthroughAndSplit(t *testing.T) {
 
 	// Without notifications the batch goes through as one request.
 	batch = `[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber"},{"jsonrpc":"2.0","id":2,"method":"net_version"}]`
-	call(t, h, "eth", batch)
+	call(t, h, batch)
 	if a.batches.Load() != before+1 {
 		t.Fatalf("expected one passthrough batch, got %d", a.batches.Load()-before)
 	}
@@ -270,7 +275,7 @@ func TestBatchUnsupportedUpstreamGetsSplit(t *testing.T) {
 	if m.FindUpstream("eth", "n0").SupportsBatch() {
 		t.Fatal("batch support wrongly detected")
 	}
-	_, out := call(t, PublicHandler(m), "eth", `[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber"},{"jsonrpc":"2.0","id":2,"method":"net_version"}]`)
+	_, out := call(t, PublicHandler(m), `[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber"},{"jsonrpc":"2.0","id":2,"method":"net_version"}]`)
 	var arr []map[string]any
 	if err := json.Unmarshal([]byte(out), &arr); err != nil || len(arr) != 2 {
 		t.Fatalf("bad batch response %s", out)
@@ -284,7 +289,7 @@ func TestWrongChainExcluded(t *testing.T) {
 		t.Fatalf("state = %s, want wrong_chain", st)
 	}
 	for range 10 {
-		_, out := call(t, PublicHandler(m), "eth", `{"jsonrpc":"2.0","id":1,"method":"net_version"}`)
+		_, out := call(t, PublicHandler(m), `{"jsonrpc":"2.0","id":1,"method":"net_version"}`)
 		if !strings.Contains(out, good.srv.URL) {
 			t.Fatalf("routed to wrong chain: %s", out)
 		}
@@ -296,7 +301,7 @@ func TestLaggingUpstreamAvoided(t *testing.T) {
 	b.height.Store(50) // far behind
 	m := newTestManager(t, a, b)
 	for range 10 {
-		_, out := call(t, PublicHandler(m), "eth", `{"jsonrpc":"2.0","id":1,"method":"net_version"}`)
+		_, out := call(t, PublicHandler(m), `{"jsonrpc":"2.0","id":1,"method":"net_version"}`)
 		if !strings.Contains(out, a.srv.URL) {
 			t.Fatalf("routed to lagging upstream: %s", out)
 		}
@@ -307,9 +312,9 @@ func TestNoUpstream(t *testing.T) {
 	a := newFakeNode(t, 1)
 	m := newTestManager(t, a)
 	a.set(func(f *fakeNode) { f.fail = true })
-	_, out := call(t, PublicHandler(m), "eth", `{"jsonrpc":"2.0","id":1,"method":"net_version"}`)
-	if !strings.Contains(out, "-32050") {
-		t.Fatalf("got %s", out)
+	_, out := call(t, PublicHandler(m), `{"jsonrpc":"2.0","id":1,"method":"net_version"}`)
+	if !strings.Contains(out, "-32050") || !strings.Contains(out, "all upstream attempts failed; last: n0: http 502") {
+		t.Fatalf("expected the upstream's failure in the error, got %s", out)
 	}
 }
 
@@ -319,7 +324,7 @@ func TestAdminAddRemoveAndReload(t *testing.T) {
 	adm := AdminHandler(m)
 
 	rec := httptest.NewRecorder()
-	adm.ServeHTTP(rec, httptest.NewRequest("POST", "/admin/chains/eth/upstreams",
+	adm.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), "POST", "/admin/chains/eth/upstreams",
 		strings.NewReader(fmt.Sprintf(`{"name":"extra","url":%q,"timeout":"5s","protocol":"jsonrpc"}`, b.srv.URL))))
 	if rec.Code != 200 {
 		t.Fatalf("add: %d %s", rec.Code, rec.Body)
@@ -333,19 +338,19 @@ func TestAdminAddRemoveAndReload(t *testing.T) {
 	}
 
 	rec = httptest.NewRecorder()
-	adm.ServeHTTP(rec, httptest.NewRequest("POST", "/admin/chains/eth/upstreams/n0/disable", nil))
+	adm.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), "POST", "/admin/chains/eth/upstreams/n0/disable", nil))
 	if st := m.FindUpstream("eth", "n0").State(time.Now()); st != "disabled" {
 		t.Fatalf("state %s", st)
 	}
 
 	rec = httptest.NewRecorder()
-	adm.ServeHTTP(rec, httptest.NewRequest("DELETE", "/admin/chains/eth/upstreams/extra", nil))
+	adm.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), "DELETE", "/admin/chains/eth/upstreams/extra", nil))
 	if rec.Code != 200 || m.FindUpstream("eth", "extra") != nil {
 		t.Fatalf("delete failed: %d", rec.Code)
 	}
 
 	rec = httptest.NewRecorder()
-	adm.ServeHTTP(rec, httptest.NewRequest("GET", "/admin/status", nil))
+	adm.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), "GET", "/admin/status", nil))
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"n0"`) {
 		t.Fatalf("status: %d %s", rec.Code, rec.Body)
 	}
@@ -355,9 +360,9 @@ func TestRESTAutoDetect(t *testing.T) {
 	esplora := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/blocks/tip/height":
-			io.WriteString(w, "870000")
+			_, _ = io.WriteString(w, "870000")
 		case "/api/tx/abc/status":
-			io.WriteString(w, `{"confirmed":true}`)
+			_, _ = io.WriteString(w, `{"confirmed":true}`)
 		default:
 			http.Error(w, "not found", 404)
 		}
@@ -371,12 +376,12 @@ chains:
     upstreams:
       - {name: esplora, url: %q}
 `, esplora.URL+"/api"))
-	m, err := NewManager(p)
+	m, err := NewManager(t.Context(), p)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(m.Close)
-	m.ProbeAll(context.Background())
+	m.ProbeAll(t.Context())
 	u := m.FindUpstream("btc", "esplora")
 	if u.Protocol() != "rest" {
 		t.Fatalf("protocol = %s, want rest", u.Protocol())
@@ -385,12 +390,15 @@ chains:
 		t.Fatalf("height = %d", h)
 	}
 	rec := httptest.NewRecorder()
-	PublicHandler(m).ServeHTTP(rec, httptest.NewRequest("GET", "/btc/rest/tx/abc/status", nil))
+	PublicHandler(m).ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), "GET", "/btc/rest/tx/abc/status", nil))
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "confirmed") {
 		t.Fatalf("rest: %d %s", rec.Code, rec.Body)
 	}
+	if rec.Header().Get("X-Content-Type-Options") != "nosniff" || !strings.Contains(rec.Header().Get("Content-Security-Policy"), "sandbox") {
+		t.Fatalf("REST passthrough missing safety headers: %v", rec.Header())
+	}
 	rec = httptest.NewRecorder()
-	PublicHandler(m).ServeHTTP(rec, httptest.NewRequest("GET", "/btc/rest/../../secret", nil))
+	PublicHandler(m).ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), "GET", "/btc/rest/../../secret", nil))
 	if rec.Code == 200 {
 		t.Fatal("path traversal not blocked")
 	}
@@ -404,17 +412,17 @@ defaults: {health_interval: 1h}
 chains:
   - {name: eth, kind: evm, upstreams: [{name: a, url: %q}]}
 `, a.srv.URL))
-	m, err := NewManager(p)
+	m, err := NewManager(t.Context(), p)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(m.Close)
 	h := PublicHandler(m)
-	if code, _ := call(t, h, "eth", `{"jsonrpc":"2.0","id":1,"method":"x"}`); code != 401 {
+	if code, _ := call(t, h, `{"jsonrpc":"2.0","id":1,"method":"x"}`); code != 401 {
 		t.Fatalf("code = %d, want 401", code)
 	}
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest("POST", "/eth", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"x"}`))
+	req := httptest.NewRequestWithContext(t.Context(), "POST", "/eth", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"x"}`))
 	req.Header.Set("X-API-Key", "secret")
 	h.ServeHTTP(rec, req)
 	if rec.Code == 401 {

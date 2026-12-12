@@ -1,0 +1,83 @@
+# End-to-end stack: real anvil and bitcoind nodes, fault-injecting
+# "chaos" upstreams, and the coin-proxy image built from this repo.
+name: coinproxy-e2e
+
+x-anvil: &anvil
+  image: ghcr.io/foundry-rs/foundry:stable
+  entrypoint: ["anvil"]
+  healthcheck:
+    test: ["CMD", "cast", "block-number", "--rpc-url", "http://127.0.0.1:8545"]
+    interval: 2s
+    retries: 30
+
+x-chaos: &chaos
+  build:
+    context: ..
+    dockerfile: e2e/chaosnode/Dockerfile
+  image: coinproxy-e2e-chaosnode
+
+services:
+  anvil-a:
+    <<: *anvil
+    command: ["--host", "0.0.0.0", "--chain-id", "31337", "--block-time", "1"]
+  anvil-b:
+    <<: *anvil
+    command: ["--host", "0.0.0.0", "--chain-id", "31337", "--block-time", "1"]
+  anvil-other:
+    <<: *anvil
+    command: ["--host", "0.0.0.0", "--chain-id", "1337", "--block-time", "1"]
+
+  # Fault injection in front of anvil-a; controlled at 127.0.0.1:18601/__chaos
+  chaos-a:
+    <<: *chaos
+    environment: {CHAOS_TARGET: "http://anvil-a:8545"}
+    ports: ["127.0.0.1:18601:8545"]
+    depends_on: {anvil-a: {condition: service_healthy}}
+
+  # Synthetic Solana nodes
+  sol-a:
+    <<: *chaos
+    environment: {CHAOS_FAKE: solana, CHAOS_GENESIS: "E2EGenesis1111111111111111111111111111111111"}
+    ports: ["127.0.0.1:18602:8545"]
+  sol-b:
+    <<: *chaos
+    environment: {CHAOS_FAKE: solana, CHAOS_GENESIS: "E2EGenesis1111111111111111111111111111111111"}
+  sol-wrong:
+    <<: *chaos
+    environment: {CHAOS_FAKE: solana, CHAOS_GENESIS: "OtherGenesis111111111111111111111111111111111"}
+
+  bitcoind:
+    image: bitcoin/bitcoin:28.1
+    command:
+      - -regtest=1
+      - -server=1
+      - -txindex=1
+      - -fallbackfee=0.0002
+      - -rpcbind=0.0.0.0
+      - -rpcallowip=0.0.0.0/0
+      - -rpcuser=e2e
+      - -rpcpassword=e2e-secret
+    healthcheck:
+      test: ["CMD", "bitcoin-cli", "-regtest", "-rpcuser=e2e", "-rpcpassword=e2e-secret", "getblockcount"]
+      interval: 2s
+      retries: 30
+
+  proxy:
+    build:
+      context: ..
+      args: {VERSION: e2e}
+    image: coinproxy-e2e-proxy
+    command: ["-config", "/etc/coin-proxy/config.yaml", "-log-level", "debug"]
+    volumes:
+      - ${E2E_CONFIG_DIR:-./testdata}:/etc/coin-proxy
+    ports:
+      - "127.0.0.1:18545:8545"
+      - "127.0.0.1:19545:9545"
+    depends_on:
+      chaos-a: {condition: service_started}
+      anvil-b: {condition: service_healthy}
+      anvil-other: {condition: service_healthy}
+      bitcoind: {condition: service_healthy}
+      sol-a: {condition: service_started}
+      sol-b: {condition: service_started}
+      sol-wrong: {condition: service_started}
